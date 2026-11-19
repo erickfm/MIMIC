@@ -9,6 +9,26 @@ const api = async (path, body) => {
   if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
   return j;
 };
+// The simulator requests this page is waiting on. One the player has moved on from (asked about another
+// moment, left the page) is cancelled on the server so it doesn't hold up the next one.
+const waiting = new Set();
+const cancelJob = (id) => { waiting.delete(id); fetch(`/api/job/${id}/cancel`, { method: "POST", keepalive: true }).catch(() => {}); };
+const cancelJobs = () => { for (const id of [...waiting]) cancelJob(id); };
+window.addEventListener("pagehide", cancelJobs);
+// Wait for a request to finish, calling tick(job) on each poll. Null when it was cancelled.
+async function waitJob(job, tick, ms = 300) {
+  waiting.add(job.id);
+  try {
+    let j = job;
+    while (j.state !== "done" && j.state !== "error" && j.state !== "cancelled") {
+      await new Promise((r) => setTimeout(r, ms));
+      j = await api(`/api/job/${job.id}`);
+      tick?.(j);
+    }
+    if (j.state === "error") throw new Error(j.error);
+    return j.state === "done" ? j : null;
+  } finally { waiting.delete(job.id); }
+}
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 const fmtTime = (f) => { const s = Math.max(0, f) / 60; return `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`; };
 const fmtTimeTenth = (f) => { const t = Math.max(0, f) / 60; return `${Math.floor(t / 60)}:${(t % 60).toFixed(1).padStart(4, "0")}`; };
@@ -40,6 +60,7 @@ let serverIso = false; // the server reads the game files from Slippi Launcher's
 // the viewer: game files from the server when it has the ISO, else handed over from this browser
 const viewerSrc = (you) => `/viewer/embed.html?mini=1&controllers=off&hudslots=game&you=${you}` + (serverIso ? "&files=/gamefiles/" : "&renderer=svg");
 const GHOST_ALPHA = 0.45;   // ghost opacity in the 3D view (the viewer's default is 0.9)
+const ME_COL = "#4cc9f0", OPP_COL = "#f25f5c";   // the timeline's "your percent" / "opponent's percent" colors
 function feedViewer(iframe, send, url, name, frame) {
   try { const st = iframe.contentDocument.createElement("style"); st.textContent = "html,body,.bg-white{background:#05070b!important}"; iframe.contentDocument.head.appendChild(st); } catch {}
   if (!serverIso && gameFiles) send({ type: "gameFiles", files: gameFiles });
@@ -49,22 +70,28 @@ function feedViewer(iframe, send, url, name, frame) {
 }
 
 // ── routing ──────────────────────────────────────────────────────────────────────────────
+let routeGen = 0;
+const routeStale = (mine) => mine !== routeGen;   // a newer navigation has started
 async function route() {
+  const mine = ++routeGen;
   cleanup?.(); cleanup = null;
+  cancelJobs();
   const h = location.hash.slice(1) || "/";
   if (gameFiles === null) gameFiles = (await keptFiles().catch(() => null)) || false;
   const st = await api("/api/status").catch(() => null);
+  if (routeStale(mine)) return;
   if (!st) { view.innerHTML = `<div class="setup"><h1>Can't reach the coach</h1><p class="lead">The coach program isn't running. Start it and reload this page.</p></div>`; return; }
   serverIso = !!st.iso?.ok;
   if (h.startsWith("/setup") || !(serverIso || gameFiles) || !st.me || !st.replay_dir_exists) return setup(st);
   try {
     const lm = h.match(/^\/lab\/(\w+)(?:\?f=(-?\d+))?/);
-    if (lm) return await lab(lm[1], lm[2] != null ? +lm[2] : null);
-    if (h.startsWith("/patterns")) return await patterns(st);
+    if (lm) return await lab(lm[1], lm[2] != null ? +lm[2] : null, mine);
+    if (h.startsWith("/patterns")) return await patterns(st, mine);
     const m = h.match(/^\/game\/(\w+)(?:\?f=(-?\d+))?/);
-    if (m) return await game(m[1], st, m[2] != null ? +m[2] : null);
-    return await library(st);
+    if (m) return await game(m[1], st, m[2] != null ? +m[2] : null, mine);
+    return await library(st, mine);
   } catch (e) {
+    if (routeStale(mine)) return;
     view.innerHTML = `<div class="setup"><h1>Couldn't open this page</h1><p class="lead">${esc(e.message)}</p><a class="btn" href="#/">Back to your games</a></div>`;
   }
 }
@@ -137,26 +164,42 @@ async function setup(st) {
     try { await api("/api/config", { replay_dir: $("#dir").value }); } catch (e) { $("#dirErr").textContent = e.message; }
     refresh();
   };
-  $("#go").onclick = () => { location.hash = "#/"; };
+  $("#go").onclick = () => { if ((location.hash || "#/") === "#/") route(); else location.hash = "#/"; };
   refresh();
 }
 
 // ── library ──────────────────────────────────────────────────────────────────────────────
-async function library(st) {
+async function library(st, gen) {
   crumbs(`<b>Your games</b>`);
   view.innerHTML = `<div class="lib"><div class="empty">Loading your games…</div></div>`;
-  const d = await api("/api/games");
-  const games = d.games;
-  const chars = [...new Set(games.map((g) => g.me?.char_name).filter(Boolean))];
-  let filter = sessionStorage.getItem("libFilter") || "all";
+  let d = await api("/api/games");
+  if (routeStale(gen)) return;
+  let games = d.games;
+  let chars = [...new Set(games.map((g) => g.me?.char_name).filter(Boolean))];
+  let filter = sessionStorage.getItem("libFilter") || "all", shown = 400;
+  // opening the library looks for new replays; show them when that look is over
+  (async () => {
+    const n0 = games.length, id0 = games[0]?.id;
+    for (let i = 0; d.scanning && i < 120; i++) {
+      await new Promise((r) => setTimeout(r, 700));
+      if ((location.hash.slice(1) || "/") !== "/") return;
+      d = await api("/api/status").then((st) => (st.scanning ? d : api("/api/games?scan=0"))).catch(() => d);
+    }
+    if (d.games.length === n0 && d.games[0]?.id === id0) return;
+    if ((location.hash.slice(1) || "/") !== "/") return;
+    games = d.games; chars = [...new Set(games.map((g) => g.me?.char_name).filter(Boolean))];
+    draw();
+  })();
   const draw = () => {
     const list = games.filter((g) => filter === "all" || g.me?.char_name === filter);
     const ok = list.filter((g) => !g.unsupported).length;
     view.innerHTML = `<div class="lib">
       <div class="libhead"><div><h1>Your games</h1><div class="dim">${esc(d.me)} · ${list.length} games · ${ok} ready to review</div></div><div class="grow"></div><a class="btn" href="#/patterns">Your patterns</a></div>
       <div class="chips">${["all", ...chars].map((c) => `<button class="chip ${c === filter ? "on" : ""}" data-c="${esc(c)}">${c === "all" ? "All" : esc(c)}</button>`).join("")}</div>
-      <div class="games">${list.slice(0, 400).map(row).join("") || `<div class="empty">No games here.</div>`}</div></div>`;
-    view.querySelectorAll(".chip").forEach((b) => (b.onclick = () => { filter = b.dataset.c; sessionStorage.setItem("libFilter", filter); draw(); }));
+      <div class="games">${list.slice(0, shown).map(row).join("") || `<div class="empty">No games here.</div>`}</div>
+      ${list.length > shown ? `<div class="row" style="justify-content:center;margin:14px 0"><span class="dim">Showing the newest ${shown} of ${list.length}.</span><button class="btn" id="more">Show 400 more</button></div>` : ""}</div>`;
+    view.querySelectorAll(".chip").forEach((b) => (b.onclick = () => { filter = b.dataset.c; shown = 400; sessionStorage.setItem("libFilter", filter); draw(); }));
+    const more = $("#more"); if (more) more.onclick = () => { shown += 400; draw(); };
   };
   const row = (g) => `<a class="game ${g.unsupported ? "off" : ""}" ${g.unsupported ? `title="${esc(g.unsupported)}"` : `href="#/game/${g.id}"`}>
       <div class="when">${esc(fmtDate(g.start))}</div>
@@ -168,9 +211,10 @@ async function library(st) {
 }
 
 // ── game view ────────────────────────────────────────────────────────────────────────────
-async function game(id, st, startAt = null) {
+async function game(id, st, startAt = null, gen) {
   view.innerHTML = `<div class="lib"><div class="empty">Loading the game…</div></div>`;
   const g = await api(`/api/game/${id}`);
+  if (routeStale(gen)) return;
   const s = g.summary;
   crumbs(`<a href="#/">Your games</a> › <b>${esc(s.me.char_name)} vs ${esc(s.opp.char_name)}</b> <span class="faint">· ${esc(s.stage)} · ${esc(fmtDate(s.start))}</span>`);
   if (s.unsupported) { view.innerHTML = `<div class="setup"><h1>Can't review this game</h1><p class="lead">${esc(s.unsupported)}</p><a class="btn" href="#/">Back to your games</a></div>`; return; }
@@ -275,9 +319,9 @@ async function game(id, st, startAt = null) {
   }
   const seekFromX = (cx) => { const r = tl.getBoundingClientRect(); const f = Math.round(frame0 + ((cx - r.left) / r.width) * (last - frame0)); seek(Math.max(frame0, Math.min(last, f))); };
   let drag = false;
-  tl.onpointerdown = (e) => { loop = null; drag = true; tl.setPointerCapture(e.pointerId); send({ type: "pause" }); seekFromX(e.clientX); };
+  tl.onpointerdown = (e) => { if (e.button) return; leave(); drag = true; tl.setPointerCapture(e.pointerId); send({ type: "pause" }); seekFromX(e.clientX); };
   tl.onpointermove = (e) => drag && seekFromX(e.clientX);
-  tl.onpointerup = () => (drag = false);
+  tl.onpointerup = tl.onpointercancel = () => (drag = false);
   const ro = new ResizeObserver(drawTl); ro.observe(tl);
 
   function costOf(f) {
@@ -303,13 +347,14 @@ async function game(id, st, startAt = null) {
     drawTl();
   }
   function seek(f) { cur = f; send({ type: "seek", frame: f }); tick(); }
-  const step = (d) => { send({ type: "pause" }); seek(Math.max(frame0, Math.min(last, cur + d))); };
+  // stepping frames inside the try being watched keeps watching it; stepping out of it lets go
+  const step = (d) => { const f = Math.max(frame0, Math.min(last, cur + d)); if (loop && (f < loop[0] || f > loop[1])) release(); send({ type: "pause" }); seek(f); };
   $("#play").onclick = () => send({ type: "toggle" });
   $("#back1").onclick = () => step(-1); $("#fwd1").onclick = () => step(1);
   $("#back10").onclick = () => step(-10); $("#fwd10").onclick = () => step(10);
-  const jumpDp = (dir) => { loop = null; send({ type: "pause" }); const f = dir > 0 ? pts.find((x) => x > cur) : [...pts].reverse().find((x) => x < cur); if (f != null) seek(f); };
+  const jumpDp = (dir) => { leave(); send({ type: "pause" }); const f = dir > 0 ? pts.find((x) => x > cur) : [...pts].reverse().find((x) => x < cur); if (f != null) seek(f); };
   $("#prevDp").onclick = () => jumpDp(-1); $("#nextDp").onclick = () => jumpDp(1);
-  $("#toLab").onclick = () => { send({ type: "pause" }); location.hash = `#/lab/${id}?f=${cur}`; };
+  $("#toLab").onclick = () => { leave(); send({ type: "pause" }); location.hash = `#/lab/${id}?f=${cur}`; };
 
   // ask the model
   // speed: the viewer runs at `fps` game frames per second (60 = normal)
@@ -321,28 +366,58 @@ async function game(id, st, startAt = null) {
     if (running) { send({ type: "pause" }); send({ type: "speed", fps }); send({ type: "play" }); } else send({ type: "speed", fps }); const b = $("#speed"); if (b) b.textContent = SPEEDS.find((x) => x[0] === fps)[1]; }
   $("#speed").onclick = () => { const i = SPEEDS.findIndex((x) => x[0] === speed); setSpeed(SPEEDS[(i + 1) % SPEEDS.length][0]); };
   let loop = null;     // [start, end] while watching a try: play it on repeat
+  let freeSpeed = 60, watchSpeed = 15;   // the speed outside / inside a watched try (each remembers the user's pick)
+  // watch frames a..e on repeat. The viewer wraps every seek into its range, so the range must go
+  // (release) before the playhead can leave.
+  function enter(a, e) {
+    if (!loop) { freeSpeed = speed; setSpeed(watchSpeed); }
+    loop = [a, e];
+    send({ type: "range", start: a, end: e });
+    seek(a); send({ type: "play" });
+  }
+  // let go of the try being watched: back to the plain replay, paused, at its own speed. The options
+  // stay listed; clicking one watches it again.
+  function release() {
+    if (!loop) return;
+    watchSpeed = speed; loop = null; testRow = null; backRow = null;
+    // `running` only changes when the viewer answers: without this, setSpeed would start a viewer
+    // the caller has just paused
+    send({ type: "pause" }); running = false;
+    send({ type: "range", start: null });
+    send({ type: "ghosts", ghosts: [] });
+    setSpeed(freeSpeed);
+    if (branch && !live.open()) showOptions();   // (Try it yourself's panel stays until it's closed)
+    tick();
+  }
+  // leave whatever is on top of the plain replay: a watched try, and a finished live attempt (its
+  // replay is still in the viewer, where a seek to a game frame would wrap around the attempt)
+  function leave() { if (live.open() && !live.on()) live.end(false); release(); }
+  let asking = 0;      // the newest ask; an older one's answer is dropped
   async function ask(at) {
-    const f = typeof at === "number" ? at : cur;
+    const f = typeof at === "number" ? at : cur, mine = ++asking;
+    const stale = () => !alive || mine !== asking;   // left this page, or asked about another moment since
+    cancelJobs();        // the previous moment's ask, tests and earlier decisions: nobody is waiting for them
     send({ type: "pause" });
     $("#ask").disabled = true; $("#prog").hidden = false; $("#progMsg").textContent = "Starting…";
     $("#prog .bar i").style.width = "0%";
     try {
       const job = await api("/api/branch", { game: id, frame: f, k: 16 });
-      let j = job; const left = timer();
-      while (j.state !== "done" && j.state !== "error") {
-        await new Promise((r) => setTimeout(r, 300));
-        j = await api(`/api/job/${job.id}`);
+      if (stale()) { cancelJob(job.id); return; }
+      const left = timer();
+      const j = await waitJob(job, (j) => {
+        if (stale()) return;
         $("#progMsg").textContent = j.state === "queued" ? "Waiting for the simulator…" : j.state === "loading" ? "Loading the models (first time only)…" : `Trying it ${j.k} ways from this exact moment…${left(j.progress)}`;
         $("#prog .bar i").style.width = `${Math.round((j.progress || 0) * 100)}%`;
-      }
-      if (j.state === "error") throw new Error(j.error);
+      });
+      if (stale()) return;
+      if (!j) throw new Error("That request was cancelled.");
       branch = j; back = null; backRow = null;
       groups = makeGroups(j); sel = 0; ex = 0; tests = []; testRow = null; testEx = 0;
       document.querySelector(".side")?.classList.add("has-branch");
-      setSpeed(15);
-      showOptions(); watch();
-    } catch (e) { toast(e.message, 5000); }
-    $("#ask").disabled = false; $("#prog").hidden = true;
+      // while Try it yourself has the viewer and the panel, the answer waits: back() lists it
+      if (!live.open()) { watch(); showOptions(); }
+    } catch (e) { if (stale()) return; toast(e.message, 5000); }
+    $("#ask").disabled = live.on(); $("#prog").hidden = true;
   }
   $("#ask").onclick = () => ask();
 
@@ -350,14 +425,15 @@ async function game(id, st, startAt = null) {
   const valued = () => branch?.valued && branch?.you?.expected != null;
   const net = (o) => (o.expected != null && valued() ? o.expected : raw(o));
   const sgn = (v) => { const r = Math.round(v); return r > 0 ? `+${r}` : `${r === 0 ? 0 : r}`; };
-  const ME_COL = "#4cc9f0", OPP_COL = "#f25f5c";   // the timeline's "your percent" / "opponent's percent" colors
   const GCOL = ["#4cc9f0", "#f72585", "#57d68d", "#ffb703", "#b388ff", "#ff7b54", "#2ec4b6", "#e0e0e0"];
   let groups = [], sel = 0, ex = 0;     // sel: chosen group (-1 = what you did); ex: which try of it
   let tests = [], testRow = null, testEx = 0, testing = false;   // "test this move" results; the one being watched
-  // the tries grouped by the master's first move, most likely first
+  // the tries grouped by the master's first move, best expected result first; inside a group the
+  // best try comes first, so what plays first is what to do
   function makeGroups(b) {
     const by = new Map();
     for (const o of b.options) { const k = o.group || o.label; if (!by.has(k)) by.set(k, []); by.get(k).push(o); }
+    for (const tries of by.values()) tries.sort((p, q) => net(q) - net(p));
     const top = (arr) => { const c = {}; for (const x of arr) { const k = x.split(" → ")[0]; c[k] = (c[k] || 0) + 1; } return Object.entries(c).sort((p, q) => q[1] - p[1])[0]; };
     function summarize(label, tries, b, other = false) {
       const v = tries.map(net), m = v.reduce((x, y) => x + y, 0) / v.length;
@@ -366,68 +442,78 @@ async function game(id, st, startAt = null) {
       return { label, tries, other, share: tries.length / b.options.length, mean: m, se: sd != null ? sd / Math.sqrt(v.length) : null, oppTop, oppN };
     }
     const list = [...by.entries()].map(([label, tries]) => summarize(label, tries, b))
-      .sort((p, q) => q.tries.length - p.tries.length || q.mean - p.mean);
-    // moves the master picked only once go together at the end
+      .sort((p, q) => q.mean - p.mean || q.tries.length - p.tries.length);
+    // moves the master picked only once go after the rest (one try is one outcome, not an average),
+    // together when there are several, best first
     const many = list.filter((g) => g.tries.length > 1), once = list.filter((g) => g.tries.length === 1);
-    const out = once.length > 1 ? [...many, summarize(`Other moves, once each`, once.flatMap((g) => g.tries), b, true)] : list;
+    const out = once.length > 1 ? [...many, summarize(`Other moves, once each`, once.flatMap((g) => g.tries).sort((p, q) => net(q) - net(p)), b, true)] : [...many, ...once];
     return out.map((g, n) => ({ ...g, color: GCOL[n % GCOL.length] }));
   }
+  // which ghosts are drawn: the master playing your character, and the opponent (remembered)
+  const ghostOn = { me: localStorage.getItem("ghostMe") !== "0", opp: localStorage.getItem("ghostOpp") !== "0" };
+  function toggleGhost(who) {
+    const all = who === "all", on = all ? !(ghostOn.me || ghostOn.opp) : !ghostOn[who];
+    for (const k of all ? ["me", "opp"] : [who]) { ghostOn[k] = on; localStorage.setItem(k === "me" ? "ghostMe" : "ghostOpp", on ? "1" : "0"); }
+    if (loop) setGhosts();
+    drawGhostToggles();
+  }
+  function drawGhostToggles() {
+    document.querySelectorAll("[data-ghost]").forEach((b) => b.classList.toggle("on", ghostOn[b.dataset.ghost]));
+  }
   function setGhosts() {
-    if (backRow != null && back) {
-      const r = back.rows[backRow], o = r.tries[backEx % r.tries.length];
-      send({ type: "ghosts", ghosts: [
-        { url: `${o.url}?only=${s.me.port}`, label: "@", color: ME_COL },
-        { url: `${o.url}?only=${s.opp.port}`, label: "@", color: OPP_COL }] });
-      return;
-    }
-    if (testRow != null && tests[testRow]) {
-      const t = tests[testRow], o = t.tries[testEx % t.tries.length];
-      send({ type: "ghosts", ghosts: [
-        { url: `${o.url}?only=${s.me.port}`, label: "@", color: ME_COL },
-        { url: `${o.url}?only=${s.opp.port}`, label: "@", color: OPP_COL }] });
-      return;
-    }
-    if (!branch || sel < 0) { send({ type: "ghosts", ghosts: [] }); return; }
     // the try as two ghosts so the players can be told apart: you (the master playing your
     // character) in your color, the opponent in theirs, each with a tag
-    const gp = groups[sel], o = gp.tries[ex % gp.tries.length];
-    send({ type: "ghosts", ghosts: [
-      { url: `${o.url}?only=${s.me.port}`, label: "@", color: ME_COL },
-      { url: `${o.url}?only=${s.opp.port}`, label: "@", color: OPP_COL }] });
+    const o = backRow != null && back ? back.rows[backRow].tries[backEx % back.rows[backRow].tries.length]
+      : testRow != null && tests[testRow] ? tests[testRow].tries[testEx % tests[testRow].tries.length]
+      : branch && sel >= 0 ? groups[sel].tries[ex % groups[sel].tries.length] : null;
+    send({ type: "ghosts", ghosts: !o ? [] : [
+      ...(ghostOn.me ? [{ url: `${o.url}?only=${s.me.port}`, label: "@", color: ME_COL }] : []),
+      ...(ghostOn.opp ? [{ url: `${o.url}?only=${s.opp.port}`, label: "@", color: OPP_COL }] : [])] });
   }
   // play the chosen line from just before the moment, on repeat
   function watch() {
     if (!branch) return;
     const a = Math.max(frame0, branch.frame - 20), e = Math.min(last, branch.frame + (branch.horizon || 90));
-    loop = [a, e];
     setGhosts();
-    send({ type: "range", start: a, end: e });
-    seek(a); send({ type: "play" });
-    drawTl();
+    enter(a, e);
   }
   function showOptions() {
     const b = branch, you = b.you, k = b.options.length;
     const yv = net(you);
+    // the headline: the best move the master tried more than once, if it beats what you did by more than luck
+    const ranked = groups.filter((g) => !g.other && g.tries.length > 1), top = ranked[0];
+    const youMove = (you.label || "").split(" → ")[0];
+    const topClear = top && ranked[1] ? top.mean - ranked[1].mean > 2 * Math.hypot(top.se, ranked[1].se) : false;
+    const verdict = !valued() || !top ? ""
+      : top.label === youMove ? `<div class="verdict ok">You picked the master's best move here: <b>${esc(top.label)}</b>.</div>`
+      : top.mean - yv >= 8 ? `<div class="verdict do">Best here: <b>${esc(top.label)}</b>, about <b>${sgn(top.mean - yv)}</b> over what you did${topClear ? "" : " (close to the next move)"}.</div>`
+      : `<div class="verdict ok">Nothing the master tried clearly beats what you did (gaps under 8 are luck).</div>`;
     const row = (g, n) => {
       const gap = g.mean - yv, cls = !valued() ? (g.mean > 2 ? "pos" : g.mean < -2 ? "neg" : "zero") : gap >= 8 ? "pos" : gap <= -8 ? "neg" : "zero";
-      const on = sel === n && testRow == null && backRow == null, o = g.tries[ex % g.tries.length];
+      const on = !!loop && sel === n && testRow == null && backRow == null, o = g.tries[ex % g.tries.length];
       return `<div class="opt ${on ? "focus" : ""}" data-g="${n}">
         <div class="dot" style="background:${on ? ME_COL : "#3a4150"}"></div>
-        <div><div class="lbl">${esc(g.label)}</div>
+        <div><div class="lbl">${esc(g.label)}${g === top && topClear && valued() ? ` <span class="best">best</span>` : ""}</div>
           <div class="res"><span class="share"><i style="width:${Math.round(g.share * 100)}%;background:#8b93a7"></i></span> ${g.tries.length} of ${k} tries${g.other ? `: ${esc(g.tries.map((o) => o.group || o.label).join(", "))}` : ""}${g.oppTop ? ` · opponent: ${esc(g.oppTop)}${g.tries.length > 1 ? ` (${g.oppN} of ${g.tries.length})` : ""}` : ""}</div>
-          ${on ? `<div class="res" style="margin-top:6px">${g.tries.length > 1 ? `<button class="btn tiny" data-step="-1">‹</button> try ${ex % g.tries.length + 1} of ${g.tries.length} <button class="btn tiny" data-step="1">›</button> · ` : ""}this try: ${esc(o.label)}; opponent: ${esc(o.opp_label || "")} · <a class="dl" href="${o.url}" download="branch_${b.frame}_${o.i}.slp" title="Save as a Slippi replay">.slp</a></div>
+          ${on ? `<div class="res" style="margin-top:6px">${g.tries.length > 1 ? `<button class="btn tiny" data-step="-1">‹</button> try ${ex % g.tries.length + 1} of ${g.tries.length} <button class="btn tiny" data-step="1">›</button> · ` : ""}this try <b>${sgn(net(o))}</b>: ${esc(o.label)}; opponent: ${esc(o.opp_label || "")} · <a class="dl" href="${o.url}" download="branch_${b.frame}_${o.i}.slp" title="Save as a Slippi replay">.slp</a></div>
           <button class="btn tiny testbtn" data-test="1" ${testing ? "disabled" : ""} title="Play this exact move 32 times against fresh opponents">Test this move ×32</button>
           <button class="btn tiny testbtn" data-try="1" title="Play this moment yourself, with this try as a ghost to follow">Try this yourself</button>` : ""}
         </div>
         <div style="text-align:right"><span class="net ${cls}">${sgn(g.mean)}</span>${g.se != null ? `<div class="faint" style="font-size:11px">±${g.se.toFixed(0)}</div>` : ""}</div></div>`;
     };
     $("#opts").innerHTML = `
-      <div class="summary">What the master does from ${fmtTimeFine(b.frame)}, most likely first (${k} tries). ${valued()
+      ${verdict}
+      <div class="summary">What the master tried from ${fmtTimeFine(b.frame)}, best expected result first (${k} tries; the bar is how often it picked the move). ${valued()
         ? `Numbers: expected damage dealt − taken over the next 5 s after the choice (a stock = 40). Gaps under 8 are luck.`
         : `The number is damage dealt − taken over the try (a stock counts 40).`}${b.exact ? "" : " <span style='color:var(--warn)'>The simulator didn't match the replay exactly here, so treat these as approximate.</span>"}</div>
+      ${loop ? `<button class="btn tiny" id="stopWatch" title="Stop repeating this try and go back to the plain replay">Back to your game <kbd>Esc</kbd></button>` : `<div class="faint" style="font-size:12.5px">Click a line to watch it over your game.</div>`}
       <div class="faint" style="font-size:12.5px;line-height:1.5"><b style="color:#4cc9f0">Blue ghost</b>: the master playing your ${esc(s.me.char_name)}. <b style="color:#f25f5c">Red ghost</b>: your opponent, ${s.opp_own_model ? "played by a model of their own play, so they react the way they do" : "played by a master model so they react"}. Solid: your real game.</div>
+      <div class="ghosttoggles"><span class="faint">Show</span>
+        <button class="btn tiny gt me" data-ghost="me" title="Show or hide the master's ghost">Master ghost</button>
+        <button class="btn tiny gt opp" data-ghost="opp" title="Show or hide the opponent's ghost">Opponent ghost</button>
+        <span class="faint"><kbd>G</kbd> both</span></div>
       <div id="tests"></div>
-      <div class="opt you ${sel === -1 && testRow == null && backRow == null ? "focus" : ""}" data-you="1"><div class="dot" style="background:transparent;border:2px solid #e8ebf2"></div>
+      <div class="opt you ${loop && sel === -1 && testRow == null && backRow == null ? "focus" : ""}" data-you="1"><div class="dot" style="background:transparent;border:2px solid #e8ebf2"></div>
         <div><div class="lbl">You: ${esc(you.label)}</div><div class="res">what you actually did · <button class="btn tiny testbtn" data-testyou="1" ${testing ? "disabled" : ""} title="Play what you did 32 times against fresh opponents">Test ×32</button></div></div><div>${`<span class="net zero">${sgn(yv)}</span>`}</div></div>
       ${groups.map(row).join("")}
       
@@ -440,12 +526,15 @@ async function game(id, st, startAt = null) {
       const st = e.target.closest("[data-step]");
       if (st) { ex = (ex + +st.dataset.step + groups[n].tries.length) % groups[n].tries.length; }
       else if (sel !== n) { sel = n; ex = 0; }
-      backRow = null; testRow = null; showOptions(); watch();
+      backRow = null; testRow = null; watch(); showOptions();
     }));
     $("#opts .opt.you").onclick = (e) => {
       if (e.target.closest("[data-testyou]")) { runTest({ you: true }, `You: ${you.label.split(" → ")[0]}`, "you"); return; }
-      sel = -1; backRow = null; testRow = null; showOptions(); watch();
+      sel = -1; backRow = null; testRow = null; watch(); showOptions();
     };
+    const sw = $("#stopWatch"); if (sw) sw.onclick = () => { send({ type: "pause" }); release(); };
+    $("#opts").querySelectorAll("[data-ghost]").forEach((b) => (b.onclick = () => toggleGhost(b.dataset.ghost)));
+    drawGhostToggles();
     drawTests();
     drawBack();
   }
@@ -453,14 +542,13 @@ async function game(id, st, startAt = null) {
   // ── Try it yourself (makeLive, below) ──
   const live = makeLive({
     id, s, send, iframe, panel: () => $("#opts"), cur: () => cur,
-    busy: (b) => { $("#tryIt").disabled = b; $("#ask").disabled = b; if (b) loop = null; },
+    busy: (b) => { $("#tryIt").disabled = b; $("#ask").disabled = b; if (b) release(); },
     youScore: (a) => (branch?.frame === a.frame && valued() ? net(branch.you) : null),
-    watch: (st) => {
-      loop = [Math.max(frame0, st.moment - 20), Math.min(last, st.end)];
-      send({ type: "range", start: loop[0], end: loop[1] }); setSpeed(15); seek(loop[0]); send({ type: "play" });
-    },
+    watch: (st) => enter(Math.max(frame0, st.moment - 20), Math.min(last, st.end)),
     back: (a) => {
       if (!alive) return;
+      release();
+      send({ type: "speed", fps: speed });   // live play ran the viewer at full speed
       send({ type: "load", url: replayUrl, name: s.file, frame: a?.frame ?? cur });
       if (branch) showOptions();
       else $("#opts").innerHTML = `<div class="dim" style="padding:6px 4px">Pause on a moment, or pick one from Biggest swings below, then ask what a master would do, or try it yourself.</div>`;
@@ -480,22 +568,28 @@ async function game(id, st, startAt = null) {
     const msg = $("#tests");
     try {
       const job = await api("/api/test", { game: id, frame: branch.frame, k: 32, label, ...body });
-      let j = job; const left = timer();
-      while (j.state !== "done" && j.state !== "error") {
-        await new Promise((r) => setTimeout(r, 300));
-        j = await api(`/api/job/${job.id}`);
+      if (!alive) { cancelJob(job.id); return; }
+      const left = timer();
+      const j = await waitJob(job, (j) => {
         if ($("#testProg")) $("#testProg").innerHTML = `<div class="testing">Testing <b>${esc(label)}</b> against 32 opponents… ${Math.round((j.progress || 0) * 100)}%${left(j.progress)}</div>`;
-      }
-      if (j.state === "error") throw new Error(j.error);
-      if (!alive || branch?.frame !== j.frame) return;
-      // the same move from another try gets a number so the two can be told apart
-      const same = tests.filter((t) => t.key !== key && t.base === label).length;
+      });
+      if (!alive) return;
+      if (j && branch?.frame === j.frame) {   // (asked about another moment meanwhile: the result has no list to go in)
+        // the same move from another try gets a number so the two can be told apart
+        const same = tests.filter((t) => t.key !== key && t.base === label).length;
+        j.tries.sort((p, q) => q.expected - p.expected);     // the best try plays first
       tests = tests.filter((t) => t.key !== key).concat([{ ...j, key, base: label, label: same ? `${label} (${same + 1})` : label }]);
-      tests.sort((p, q) => q.mean - p.mean);
-      testRow = tests.findIndex((t) => t.key === key); testEx = 0;
-    } catch (e) { toast(e.message, 5000); }
-    testing = false; showOptions();
-    if (testRow != null) { watch(); $("#tests")?.scrollIntoView({ block: "nearest", behavior: "smooth" }); }
+        tests.sort((p, q) => q.mean - p.mean);
+        testRow = tests.findIndex((t) => t.key === key); testEx = 0; backRow = null;
+      }
+    } catch (e) { if (!alive) return; toast(e.message, 5000); }
+    testing = false;
+    // let go of the moment meanwhile (or trying it yourself): list the result, don't pull the playhead back
+    if (!loop || live.open()) testRow = null;
+    if (live.open()) return;        // Try it yourself has the panel: back() lists the result
+    if (testRow != null) watch();
+    showOptions();
+    if (testRow != null) $("#tests")?.scrollIntoView({ block: "nearest", behavior: "smooth" });
   }
   function drawTests() {
     const el = $("#tests");
@@ -522,7 +616,7 @@ async function game(id, st, startAt = null) {
       if (e.target.closest("[data-ttry]")) { const t = tests[n], o = t.tries[testEx % t.tries.length]; tryIt({ frame: t.frame, ghost: o.url, label: t.label, master: t.mean }); return; }
       if (st) { const L = tests[n].tries.length; testEx = (testEx + +st.dataset.tstep + L) % L; }
       else { testRow = testRow === n ? null : n; testEx = 0; backRow = null; }
-      showOptions(); watch();
+      watch(); showOptions();
     }));
   }
 
@@ -532,7 +626,7 @@ async function game(id, st, startAt = null) {
     if (!el) return;
     if (!branch?.valued) { el.innerHTML = ""; return; }
     if (!back) {
-      el.innerHTML = `<button class="btn" id="goBack" style="width:100%">Could you have avoided this spot?</button>
+      el.innerHTML = `<button class="btn" id="goBack" style="width:100%" ${goingBack.has(branch.frame) ? "disabled" : ""}>${goingBack.has(branch.frame) ? "Playing out the earlier moments…" : "Could you have avoided this spot?"}</button>
         <div class="hint" style="margin-top:6px">Plays the master from your decisions in the 3 seconds before this, and scores every line at the same moment.</div>`;
       $("#goBack").onclick = goBack;
       return;
@@ -553,26 +647,32 @@ async function game(id, st, startAt = null) {
       const n = +row.dataset.b, st = e.target.closest("[data-bstep]");
       if (st) { const L = back.rows[n].tries.length; backEx = (backEx + +st.dataset.bstep + L) % L; }
       else { backRow = backRow === n ? null : n; backEx = 0; testRow = null; }
-      showOptions();
       const r = back.rows[n];
-      if (backRow != null) { loop = [Math.max(frame0, r.frame - 30), Math.min(last, back.end + 30)]; send({ type: "range", start: loop[0], end: loop[1] }); seek(loop[0]); send({ type: "play" }); }
+      if (backRow != null) { setGhosts(); enter(Math.max(frame0, r.frame - 30), Math.min(last, back.end + 30)); }
       else watch();
+      showOptions();
     }));
   }
+  const goingBack = new Set();     // the moments whose earlier decisions are being played out
   async function goBack() {
+    const at = branch.frame;
+    if (goingBack.has(at)) return;
+    goingBack.add(at);
+    const here = () => alive && branch?.frame === at;     // still looking at the moment this was asked for
     const btn = $("#goBack"); btn.disabled = true; btn.textContent = "Starting…";
     try {
-      const job = await api("/api/earlier", { game: id, frame: branch.frame, k: 8 });
-      let j = job; const left = timer();
-      while (j.state !== "done" && j.state !== "error") {
-        await new Promise((r) => setTimeout(r, 400));
-        j = await api(`/api/job/${job.id}`);
-        if ($("#goBack")) $("#goBack").textContent = j.state === "queued" ? "Waiting for the simulator…" : `Playing out the earlier moments… ${Math.round((j.progress || 0) * 100)}%${left(j.progress)}`;
-      }
-      if (j.state === "error") throw new Error(j.error);
-      if (!alive) return;
+      const job = await api("/api/earlier", { game: id, frame: at, k: 8 });
+      if (!alive) { cancelJob(job.id); goingBack.delete(at); return; }
+      const left = timer();
+      const j = await waitJob(job, (j) => {
+        if (here() && $("#goBack")) $("#goBack").textContent = j.state === "queued" ? "Waiting for the simulator…" : `Playing out the earlier moments… ${Math.round((j.progress || 0) * 100)}%${left(j.progress)}`;
+      }, 400);
+      goingBack.delete(at);
+      if (!j) { if (here()) drawBack(); return; }
+      if (!here()) return;
+      for (const r of j.rows) r.tries.sort((p, q) => q.expected - p.expected);   // the best try plays first
       back = j; backRow = null; drawBack();
-    } catch (e) { toast(e.message, 5000); drawBack(); }
+    } catch (e) { goingBack.delete(at); if (alive) { toast(e.message, 5000); if (here()) drawBack(); } }
   }
 
   async function loadReview() {
@@ -615,15 +715,17 @@ async function game(id, st, startAt = null) {
       const sub = vs != null && vs <= -8 && c.best ? `<span class="faint sub">master: ${esc(c.best)}</span>` : "";
       return `<button class="rev ${p.tag}" data-f="${p.frame}"><span class="mono">${fmtTimeTenth(p.frame)}</span><span class="lbl">${esc(p.did)}${sub}</span>${right}</button>`;
     }).join("");
-    $("#revList").querySelectorAll(".rev").forEach((b) => (b.onclick = () => { send({ type: "pause" }); send({ type: "range", start: null }); seek(+b.dataset.f); ask(+b.dataset.f); }));
+    $("#revList").querySelectorAll(".rev").forEach((b) => (b.onclick = () => { leave(); send({ type: "pause" }); seek(+b.dataset.f); ask(+b.dataset.f); }));
   }
 
   const onKey = (e) => {
-    if (e.target.closest("input,select,textarea")) return;
+    if (e.target.closest("input,select,textarea") || e.ctrlKey || e.metaKey || e.altKey) return;
     if (live.on()) return;
     if ((e.key === "t" || e.key === "T") && !$("#tryIt").disabled) { e.preventDefault(); tryIt(); return; }
     if ((e.key === "r" || e.key === "R") && live.again()) { e.preventDefault(); return; }
     if (e.code === "Space") { e.preventDefault(); send({ type: "toggle" }); }
+    else if (e.key === "Escape" && loop) { e.preventDefault(); send({ type: "pause" }); release(); }
+    else if ((e.key === "g" || e.key === "G") && branch) { e.preventDefault(); toggleGhost("all"); }
     else if (e.key === "ArrowLeft") { e.preventDefault(); step(e.shiftKey ? -10 : -1); }
     else if (e.key === "ArrowRight") { e.preventDefault(); step(e.shiftKey ? 10 : 1); }
     else if (e.key === "]") jumpDp(1);
@@ -638,9 +740,10 @@ async function game(id, st, startAt = null) {
 // ── Try it yourself: play a moment live against the bot (server: live.py, on the CPU) ──
 // c: {id, s, send, iframe, panel(), cur(), busy(on), youScore(args), watch(status), back(args)}.
 // args: {frame, ghost?, label?, master?} for a moment of the game, or {lab: {at, place, states}}.
+const PAD = new PadReader();   // one for the page: a connected GameCube adapter stays connected across views
 function makeLive(c) {
   let on = false, sess = null, src = null, onLoaded = null, again = null, args = null, speed = 1;
-  const pad = new PadReader();
+  const pad = PAD;
   const panel = (html) => { c.panel().innerHTML = `<div class="live">${html}</div>`; };
   const q = (sel) => c.panel().querySelector(sel);
   const controllerLine = () => `<div class="ctl"><span class="dot2"></span>Controller: <b class="ctlName">${esc(pad.source())}</b>
@@ -652,8 +755,10 @@ function makeLive(c) {
   };
   const ghosts = () => (args.ghost ? [{ url: `${args.ghost}?only=${c.s.me.port}`, label: "@", color: ME_COL }] : []);
 
+  let gen = 0;     // bumped by end(): a start() still waiting on the server sees it and stops
   async function start(a) {
     if (on) return;
+    const mine = ++gen, stale = () => mine !== gen;
     args = a; again = null;
     c.send({ type: "pause" });
     on = true; pad.start(); c.busy(true);
@@ -661,8 +766,9 @@ function makeLive(c) {
     wireController();
     try {
       let j = await api("/api/live", a.lab ? { game: c.id, lab: a.lab } : { game: c.id, frame: a.frame });
+      if (stale()) { fetch(`/api/live/${j.id}/stop`, { method: "POST" }).catch(() => {}); return; }   // ended meanwhile: end() didn't know this session
       sess = j;
-      while (j.state === "preparing") { await new Promise((r) => setTimeout(r, 200)); j = await api(`/api/live/${sess.id}`); }
+      while (j.state === "preparing") { await new Promise((r) => setTimeout(r, 200)); if (stale()) return; j = await api(`/api/live/${j.id}`); if (stale()) return; }
       if (j.state === "error") throw new Error(j.error);
       sess = j;
       const speeds = [[1, "Full speed"], [0.5, "Half"], [0.25, "Quarter"]].filter(([v]) => v <= j.max_speed + 1e-6);
@@ -687,9 +793,9 @@ function makeLive(c) {
         const wait = () => { if (!on) return done(); if (pad.read().buttons.includes("start")) done(); else requestAnimationFrame(wait); };
         requestAnimationFrame(wait);
       });
-      if (!on) return;
+      if (!on || stale()) return;
       await play();
-    } catch (e) { toast(e.message || String(e), 6000); end(true); }
+    } catch (e) { if (stale()) return; toast(e.message || String(e), 6000); end(true); }
   }
 
   async function play() {
@@ -725,7 +831,7 @@ function makeLive(c) {
       if (!inflight && (!samePad(p, last) || held.size > p.buttons.length || t - lastT > 100)) {
         const out = { ...p, buttons: [...new Set([...p.buttons, ...held])] };
         held = new Set();
-        inflight = true; last = p; lastT = t;
+        inflight = true; last = out; lastT = t;
         fetch(`/api/live/${j.id}/pad`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(out) })
           .catch(() => {}).finally(() => { inflight = false; });
       }
@@ -772,6 +878,7 @@ function makeLive(c) {
   }
 
   function end(stopServer) {
+    gen++;
     if (stopServer && sess && on) fetch(`/api/live/${sess.id}/stop`, { method: "POST" }).catch(() => {});
     src?.close(); src = null;
     const was = args;
@@ -784,15 +891,17 @@ function makeLive(c) {
   return {
     start, end, frame,
     on: () => on,
+    open: () => on || !!again,     // the panel is this one's: a session under way, or its result
     again: () => { if (!again) return false; again(); return true; },
     loaded: () => { if (onLoaded) { const f = onLoaded; onLoaded = null; f(); } },
   };
 }
 
 // ── patterns ─────────────────────────────────────────────────────────────────────────────
-async function patterns(st) {
+async function patterns(st, gen) {
   crumbs(`<a href="#/">Your games</a> › <b>Your patterns</b>`);
-  const d = await api("/api/games");
+  const d = await api("/api/games?scan=0");
+  if (routeStale(gen)) return;
   const chars = [...new Set(d.games.filter((g) => !g.unsupported && g.reviewable).map((g) => g.me?.char_name).filter(Boolean))];
   let char = chars.includes(sessionStorage.getItem("patChar")) ? sessionStorage.getItem("patChar") : chars[0];
   const draw = (body) => {
@@ -803,20 +912,24 @@ async function patterns(st) {
     view.querySelectorAll(".chip").forEach((b) => (b.onclick = () => { char = b.dataset.c; sessionStorage.setItem("patChar", char); run(); }));
   };
   const bars = (list) => list.map(([k, v]) => `<div class="pbar"><span>${esc(k)}</span><i style="width:${Math.round(v * 100)}%"></i><b>${Math.round(v * 100)}%</b></div>`).join("") || `<div class="faint">—</div>`;
+  let runs = 0;
   async function run() {
+    const mine = ++runs, stale = () => mine !== runs || !location.hash.startsWith("#/patterns");
     draw(`<div class="labcard"><div id="pmsg" class="dim">Starting…</div><div class="bar" style="margin-top:8px"><i id="pbar"></i></div><div class="faint" style="margin-top:8px;font-size:12px">This looks through your 40 most recent games and asks the master about the situations that stand out. The first time, each game gets reviewed, which takes a while (it keeps going if you leave this page); reviewed games are instant after that.</div></div>`);
     let key = `pat:${char}`, j;
     try {
       j = await api("/api/patterns", { char, n: 40 }); const left = timer();
+      if (stale()) return;
       while (j.state !== "done" && j.state !== "error") {
         await new Promise((r) => setTimeout(r, 1000));
-        if (!location.hash.startsWith("#/patterns")) return;
+        if (stale()) return;
         j = await api(`/api/job/${j.id}`);
+        if (stale()) return;
         const m = $("#pmsg"); if (m) m.textContent = (j.message || "Working…") + left(j.progress);
         const b = $("#pbar"); if (b) b.style.width = `${Math.round((j.progress || 0) * 100)}%`;
       }
       if (j.state === "error") throw new Error(j.error);
-    } catch (e) { draw(`<div class="empty">${esc(e.message)}</div>`); return; }
+    } catch (e) { if (!stale()) draw(`<div class="empty">${esc(e.message)}</div>`); return; }
     draw(`<div class="summary" style="padding:0 0 12px">${j.decisions} decisions in ${j.games} games. Each number is how much a situation costs you per time, in expected score over the next 5 seconds, compared with your average decision (± is the uncertainty). Many situations are checked, so treat one that's barely past its ± with care.</div>
       <div class="pats">${j.patterns.map((f) => `<div class="pat">
         <div class="pathead"><h2>${esc(f.situation[0].toUpperCase() + f.situation.slice(1))}</h2><span class="net ${f.mean <= -2 ? "neg" : "zero"}">${f.mean > 0 ? "+" : ""}${f.mean.toFixed(1)} <span class="faint" style="font-weight:400">± ${f.se.toFixed(1)}</span></span></div>
@@ -841,12 +954,14 @@ const STAGE_GEO = {
   "Pokémon Stadium": { top: [-87.75, 87.75], under: [[87.75, 0], [87.75, -4], [70, -20], [-70, -20], [-87.75, -4], [-87.75, 0]], plats: [[-55, -25, 25], [25, 55, 25]], blast: [-230, -111, 230, 180] },
 };
 
-async function lab(id, f0) {
+async function lab(id, f0, gen) {
   view.innerHTML = `<div class="lib"><div class="empty">Loading the lab…</div></div>`;
   const g = await api(`/api/game/${id}`);
+  if (routeStale(gen)) return;
   const s = g.summary;
   if (s.unsupported) { view.innerHTML = `<div class="setup"><h1>Can't use this game in the Lab</h1><p class="lead">${esc(s.unsupported)}</p></div>`; return; }
   const st = await api(`/api/game/${id}/state?f=${f0 ?? g.points[0]?.frame ?? 600}`);
+  if (routeStale(gen)) return;
   const at = st.frame;
   crumbs(`<a href="#/">Your games</a> › <a href="#/game/${id}">${esc(s.me.char_name)} vs ${esc(s.opp.char_name)}</a> › <b>Lab</b> <span class="faint">· ${esc(st.stage)} · from ${fmtTime(at)}</span>`);
   const geo = STAGE_GEO[st.stage] || STAGE_GEO["Final Destination"];
@@ -969,74 +1084,84 @@ async function lab(id, f0) {
   const iframe = $("#player");
   const send = (m) => iframe.contentWindow?.postMessage(m, "*");
   let cur = at, running = false, result = null, focus = 0;
+  let labAlive = true, job = false, afterLoad = null;   // job: a play-out is under way; afterLoad: run when the viewer has the try
   const onMsg = (e) => {
     if (e.source !== iframe.contentWindow) return;
     const m = e.data || {};
     if (m.type === "frame") { cur = m.frame; running = m.running; tickLab(); live.frame(); }
-    else if (m.type === "loaded") { send({ type: "ghostAlpha", alpha: GHOST_ALPHA }); live.loaded(); }
+    else if (m.type === "loaded") { send({ type: "ghostAlpha", alpha: GHOST_ALPHA }); live.loaded(); if (afterLoad) { const f = afterLoad; afterLoad = null; f(); } }
   };
   window.addEventListener("message", onMsg);
   iframe.addEventListener("load", () => feedViewer(iframe, send, `/api/game/${id}/replay.slp`, s.file, at));
   function tickLab() {
     $("#clock").innerHTML = result ? `<b>${((cur - result.frame) / 60).toFixed(2)} s</b> <span class="faint">into try ${focus + 1}</span>` : `<span class="faint">your game at ${fmtTimeFine(cur)}</span>`;
     $("#play").textContent = running ? "❚❚" : "▶";
-    $("#cont").disabled = !result || cur <= result.frame || running;
+    $("#cont").disabled = job || live.open() || !result || cur <= result.frame || running;
   }
   $("#play").onclick = () => send({ type: "toggle" });
   $("#back1").onclick = () => { send({ type: "pause" }); send({ type: "seek", frame: cur - 1 }); };
   $("#fwd1").onclick = () => { send({ type: "pause" }); send({ type: "seek", frame: cur + 1 }); };
 
   async function playOut(from) {
-    $("#go").disabled = true; $("#cont").disabled = true; $("#prog").hidden = false; $("#progMsg").textContent = "Starting…";
+    if (job) return;
+    if (live.open()) live.end(true);      // a live attempt or its result gives way to the play-out
+    job = true;
+    $("#go").disabled = true; $("#cont").disabled = true; $("#tryLab").disabled = true; $("#prog").hidden = false; $("#progMsg").textContent = "Starting…";
     try {
-      const body = { game: id, at, k: 6, horizon: 300, ...setup() };
+      // continuing a try keeps the setup that try was made from, not the editor's current one
+      const used = from ? result.setup : setup();
+      const body = { game: id, at, k: 6, horizon: 300, ...used };
       if (from) Object.assign(body, from);
-      let j = await api("/api/lab", body); const left = timer();
-      while (j.state !== "done" && j.state !== "error") {
-        await new Promise((r) => setTimeout(r, 300));
-        j = await api(`/api/job/${j.id}`);
+      const sent = await api("/api/lab", body); const left = timer();
+      if (!labAlive) { cancelJob(sent.id); return; }
+      const j = await waitJob(sent, (j) => {
+        if (!labAlive) return;
         $("#progMsg").textContent = j.state === "loading" ? "Loading the models (first time only)…" : `Playing it out ${j.k} ways…${left(j.progress)}`;
         $("#prog .bar i").style.width = `${Math.round((j.progress || 0) * 100)}%`;
-      }
-      if (j.state === "error") throw new Error(j.error);
+      });
+      if (!labAlive) return;
+      if (!j) throw new Error("That request was cancelled.");
+      const rawOf = (x) => x.dealt - x.taken + 40 * (x.stocks_taken - x.stocks_lost);
+      j.options.sort((p, q) => rawOf(q) - rawOf(p));      // best result first
+      j.setup = used;
       result = j; focus = 0;
+      send({ type: "speed", fps: 60 });   // (watching a live attempt leaves the viewer in slow motion)
       showTry();
-    } catch (e) { toast(e.message, 5000); }
-    $("#go").disabled = false; $("#prog").hidden = true;
+    } catch (e) { if (labAlive) toast(e.message, 5000); }
+    job = false;
+    if (!labAlive) return;
+    $("#go").disabled = false; $("#tryLab").disabled = false; $("#prog").hidden = true; tickLab();
   }
   function showTry() {
     const r = result, o = r.options[focus];
+    // the range and play go out once the viewer has the try (a load clears the viewer's range)
+    afterLoad = () => { send({ type: "ghosts", ghosts: [] }); send({ type: "range", start: r.frame - 1, end: r.frame + 300 }); send({ type: "play" }); };
     send({ type: "load", url: o.url, name: `try ${focus + 1}`, frame: r.frame - 1 });
-    setTimeout(() => {
-      send({ type: "ghosts", ghosts: [] });
-      send({ type: "range", start: r.frame - 1, end: r.frame + 300 }); send({ type: "play" });
-    }, 400);
     const raw = (x) => x.dealt - x.taken + 40 * (x.stocks_taken - x.stocks_lost);
-    $("#opts").innerHTML = `${r.unsettled?.length ? `<div class="warnline">${r.unsettled.map((q) => (q === s.me.port ? "You" : esc(s.opp.char_name))).join(" and ")} couldn't get into the position you picked, so these start from where the game put ${r.unsettled.length > 1 ? "them" : "it"}.</div>` : ""}<div class="summary">${r.options.length} ways it plays out from your setup (5 seconds each). Models of master players play both sides. Click one to watch it up close; pause anywhere and "Continue from here" to play out that moment again.</div>` +
-      r.options.map((x) => `<div class="opt ${x.i === focus ? "focus" : ""}" data-i="${x.i}"><div class="dot" style="background:${x.color}"></div>
+    $("#opts").innerHTML = `${r.unsettled?.length ? `<div class="warnline">${r.unsettled.map((q) => (q === s.me.port ? "You" : esc(s.opp.char_name))).join(" and ")} couldn't get into the position you picked, so these start from where the game put ${r.unsettled.length > 1 ? "them" : "it"}.</div>` : ""}<div class="summary">${r.options.length} ways it plays out from your setup (5 seconds each), best result for you first. Models of master players play both sides. Click one to watch it up close; pause anywhere and "Continue from here" to play out that moment again.</div>` +
+      r.options.map((x, n) => `<div class="opt ${n === focus ? "focus" : ""}" data-i="${n}"><div class="dot" style="background:${x.color}"></div>
         <div><div class="lbl">You: ${esc(x.label)}</div><div class="res">Opponent: ${esc(x.opp_label)}<br>dealt ${x.dealt.toFixed(0)}% · took ${x.taken.toFixed(0)}%${x.stocks_taken ? ` · took a stock` : ""}${x.stocks_lost ? ` · lost a stock` : ""}</div></div>
         <div style="text-align:right"><span class="net ${raw(x) > 2 ? "pos" : raw(x) < -2 ? "neg" : "zero"}">${raw(x) > 0 ? "+" : ""}${raw(x).toFixed(0)}</span><div><a class="dl" href="${x.url}" download="lab_${x.i}.slp">.slp</a></div></div></div>`).join("");
     $("#opts").querySelectorAll(".opt").forEach((el) => (el.onclick = (e) => { if (e.target.closest("a")) return; focus = +el.dataset.i; showTry(); }));
     tickLab();
   }
   $("#go").onclick = () => playOut(null);
-  $("#cont").onclick = () => { send({ type: "pause" }); playOut({ from_job: result.id, from_try: focus, frame: cur }); };
+  $("#cont").onclick = () => { send({ type: "pause" }); playOut({ from_job: result.id, from_try: result.options[focus].i, frame: cur }); };
   // Try it yourself: the setup, played live (makeLive)
-  let labAlive = true;
   const live = makeLive({
     id, s, send, iframe, panel: () => $("#opts"), cur: () => cur,
-    busy: (b) => { $("#go").disabled = b; $("#tryLab").disabled = b; },
+    busy: (b) => { if (b) afterLoad = null; $("#go").disabled = b || job; $("#tryLab").disabled = b || job; },
     youScore: () => null,
     watch: (st) => { send({ type: "range", start: st.moment - 20, end: st.end }); send({ type: "speed", fps: 15 }); send({ type: "seek", frame: st.moment - 20 }); send({ type: "play" }); },
     back: () => {
       if (!labAlive) return;
       send({ type: "speed", fps: 60 });
-      if (result) showTry(); else { send({ type: "load", url: `/api/game/${id}/replay.slp`, name: s.file, frame: at }); $("#opts").innerHTML = ""; }
+      if (result) showTry(); else { send({ type: "range", start: null }); send({ type: "load", url: `/api/game/${id}/replay.slp`, name: s.file, frame: at }); $("#opts").innerHTML = ""; }
     },
   });
   $("#tryLab").onclick = () => live.start({ lab: { at, ...setup() } });
   const onKey = (e) => {
-    if (e.target.closest("input") || live.on()) return;
+    if (e.target.closest("input") || live.on() || e.ctrlKey || e.metaKey || e.altKey) return;
     if ((e.key === "r" || e.key === "R") && live.again()) { e.preventDefault(); return; }
     if (e.code === "Space") { e.preventDefault(); send({ type: "toggle" }); }
   };

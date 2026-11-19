@@ -7,10 +7,10 @@
  "seed": 1,
  "parent": "puff-S-bc2-hf14k-s1",
  "char": "puff",
- "commit": "d3704b0-dirty",
- "host": "434d0c188518",
- "started": "2026-11-17T08:55:33+00:00",
- "status": "stopped",
+ "commit": "6f4e80d-dirty",
+ "host": "aurora",
+ "started": "2026-11-18T14:16:36+00:00",
+ "status": "done",
  "recipe_resolved": {
   "tag": "rl4",
   "stage": "rl",
@@ -34,13 +34,13 @@
   "python3",
   "tools/sim_rl.py",
   "--policy-dir",
-  "/workspace/MIMIC/runs/puff-S-bc2-hf14k-s1/policy",
+  "/home/erick/projects/MIMIC/runs/puff-S-bc2-hf14k-s1/policy",
   "--templates",
   "replays_doc_rt",
   "--char",
   "JIGGLYPUFF",
   "--out-dir",
-  "/workspace/MIMIC/runs/puff-S-bc2-hf14k-s1.rl4-s1/rl",
+  "/home/erick/projects/MIMIC/runs/puff-S-bc2-hf14k-s1.rl4-s1/rl",
   "--seed",
   "1",
   "--vr",
@@ -64,6 +64,7 @@
   "--ppo-amp",
   "--compile-learner"
  ],
- "finished": "2026-11-17T10:32:33+00:00",
- "note": "stopped at u100 of 200 when box 2 was shut down (vast credit); rl_u*.pt copied, optimizer state not copied, no policy/ export, no h2h"
+ "policy_from": "runs/puff-S-bc2-hf14k-s1.rl4-s1/rl/rl_u0200.pt",
+ "finished": "2026-11-18T16:52:00+00:00",
+ "wall_min": 155.4
 }

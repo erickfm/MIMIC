@@ -1,0 +1,21 @@
+{
+ "a": "dk-S-bc2-hf4k-s1.rl4-s1",
+ "b": "dk-S-bc2-hf4k-s1",
+ "games": 192,
+ "seed": 41,
+ "precision": "bf16",
+ "templates": "replays_doc_rt",
+ "a_wins": 171,
+ "b_wins": 21,
+ "draws": 0,
+ "a_win_rate": 0.8906,
+ "wilson95": [
+  0.8386,
+  0.9273
+ ],
+ "p_two_sided": 2.02995621176414e-30,
+ "stock_margin_a": 1.875,
+ "seconds": 374,
+ "commit": "6f4e80d-dirty",
+ "finished": "2026-11-19T23:02:44+00:00"
+}

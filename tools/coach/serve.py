@@ -8,7 +8,7 @@ leave the browser). This server reads the replay folder, finds decision points, 
 native sim + models to branch from a game (tools/coach/branch.py). Nothing here sends game
 files anywhere.
 """
-import argparse, collections, hashlib, json, mimetypes, os, queue, re, subprocess, sys, threading, time, traceback, uuid
+import argparse, collections, hashlib, json, mimetypes, os, queue, re, shutil, subprocess, sys, threading, time, traceback, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -303,8 +303,9 @@ class Library:
         right after it never shows the old folder's games as the new folder's."""
         with self.lock:
             if self.scanning:
+                self.wanted = folder          # scanned as soon as this scan ends
                 return
-            self.scanning = True
+            self.scanning, self.wanted = True, None
         threading.Thread(target=self._scan, args=(folder,), daemon=True).start()
 
     def _scan(self, folder):
@@ -323,7 +324,11 @@ class Library:
             HOME.mkdir(parents=True, exist_ok=True)
             self.cache_path.write_text(json.dumps(self.cache))
         finally:
-            self.scanning = False
+            with self.lock:
+                nxt, self.wanted = getattr(self, "wanted", None), None
+                self.scanning = nxt is not None
+            if nxt is not None:
+                self._scan(nxt)
 
     def codes(self):
         c = collections.Counter(p["code"] for g in self.games for p in g["players"] if p.get("code"))
@@ -368,6 +373,18 @@ def summary(game, me_code):
 # ── game analysis ────────────────────────────────────────────────────────────────────────────
 
 _game_cache = {}
+
+
+def point_at(points, frame):
+    """The decision `frame` belongs to: the latest one at or before it, while the frame is still
+    inside its stretch (the web app's nearestPoint; the stretches of neighbouring decisions overlap,
+    so "the first that contains it" picked the previous decision most of the time)."""
+    pt = None
+    for p in points:
+        if p["frame"] > frame:
+            break
+        pt = p
+    return pt if pt is not None and frame < pt["frame"] + pt["wait"] + 30 else None
 
 
 def analyse(game, me_code):
@@ -483,6 +500,10 @@ def reaction(char, st, x, ox):
     return describe(char, st[k:], x[k:], ox[k:]) if k else describe(char, st, x, ox)
 
 
+class Cancelled(Exception):
+    """The player moved on from the request this job answers."""
+
+
 class Jobs:
     """One GPU worker thread: branch requests and game reviews, in order."""
 
@@ -504,8 +525,30 @@ class Jobs:
         self.q.put((1 if kw.get("review") else 0, self._n, jid, game, an))
         return self.jobs[jid]
 
+    def cancel(self, jid):
+        """Drop a request nobody is waiting for: a queued one never runs, a running one stops at its
+        next simulated frame. Reviews, their master comparisons and the patterns report are kept (their
+        results are saved and reused)."""
+        job = self.jobs.get(jid)
+        if not job or job["kind"] in ("review", "patterns") or job.get("review"):
+            return False
+        if job["state"] in ("done", "error", "cancelled"):
+            return False
+        job["cancel"] = True
+        if job["state"] == "queued":
+            job["state"] = "cancelled"
+        return True
+
+    def progress(self, job, scale=None):
+        """The rollout's per-frame callback: records progress, and stops a cancelled job."""
+        def cb(f):
+            if job.get("cancel"):
+                raise Cancelled()
+            job["progress"] = round(scale(f) if scale else f, 3)
+        return cb
+
     def value(self, char):
-        if char not in self.values:
+        if self.values.get(char) is None:
             self.values[char] = load_value(char, self.device)
         return self.values[char]
 
@@ -531,6 +574,8 @@ class Jobs:
         from branch import Brancher
         job = self.jobs[jid]
         try:
+            if job.get("cancel"):
+                raise Cancelled()
             job["state"] = "loading" if self.brancher is None else "running"
             if self.brancher is None:
                 self.brancher = Brancher(self.device, iso=self.iso_path)
@@ -547,6 +592,10 @@ class Jobs:
                 self.do_test(jid, job, game, an)
             else:
                 self.do_branch(jid, job, game, an)
+        except Cancelled:
+            job["state"] = "cancelled"
+            for d in (HOME / "branches").glob(f"{jid}*"):
+                shutil.rmtree(d, ignore_errors=True)
         except Exception as e:
             traceback.print_exc()
             job.update(state="error", error=str(e)[:300])
@@ -560,7 +609,9 @@ class Jobs:
     def _review_key(self, an):
         char = an["me"]["char"]
         vp = value_path(char)
-        return dict(me=an["me"].get("code"), value=str(vp), value_mtime=vp.stat().st_mtime if vp else None,
+        # ver: bumped when what a review stores changes meaning (2: move labels skip a move already
+        # under way; comparisons scored over the decision's own stretch)
+        return dict(ver=2, me=an["me"].get("code"), value=str(vp), value_mtime=vp.stat().st_mtime if vp else None,
                     policy=str(Path(policy_dir(char)).resolve()),
                     opp_policy=str(Path(opp_policy(an["opp"])).resolve()))
 
@@ -637,15 +688,16 @@ class Jobs:
             p["tag"] = ("costly" if p["cost"] <= min(-8.0, lo[-1] if len(lo) else -8) else
                         "great" if p["cost"] >= max(8.0, hi[0] if len(hi) else 8) else None)
         step = max(1, len(frames) // 1500)
-        job.update(state="done", progress=1.0, eval=[[int(f), round(float(v), 1)] for f, v in zip(frames[::step], sc[::step])],
-                   points=pts, r2=float(V.r2) if V.r2 is not None else None)
-        self.reviews[game["id"]] = dict(job, eval_full=[[int(f), float(v)] for f, v in zip(frames, sc)])
-        job["compare"] = {}
+        # the comparisons are listed before the job says "done": the page stops polling at "done"
+        cmp = {}
         for p in (pts if compare else []):
             if p["tag"]:
                 b = self.submit("branch", game, an, frame=p["frame"], k=16, horizon=-1, review=job["id"])
-                job["compare"][str(p["frame"])] = dict(job=b["id"], state="queued")
-        self.reviews[game["id"]]["compare"] = job["compare"]
+                cmp[str(p["frame"])] = dict(job=b["id"], state="queued")
+        done = dict(state="done", progress=1.0, eval=[[int(f), round(float(v), 1)] for f, v in zip(frames[::step], sc[::step])],
+                    points=pts, r2=float(V.r2) if V.r2 is not None else None, compare=cmp)
+        self.reviews[game["id"]] = dict(job, **done, eval_full=[[int(f), float(v)] for f, v in zip(frames, sc)])
+        job.update(done)
         self.save_review(game, an)
 
     def do_branch(self, jid, job, game, an):
@@ -653,17 +705,18 @@ class Jobs:
         from value import score
         frame, k, horizon = job["frame"], job["k"], job["horizon"]
         me, opp = an["me"], an["opp"]
-        out_dir = HOME / "branches" / jid
-        out_dir.mkdir(parents=True, exist_ok=True)
+        out_dir = None if job.get("review") else HOME / "branches" / jid
+        if out_dir:
+            out_dir.mkdir(parents=True, exist_ok=True)
         pol = {me["port"]: policy_dir(me["char"]), opp["port"]: opp_policy(opp)}
         V = self.value(me["char"])
-        pt = next((p for p in an["points"] if p["frame"] <= frame < p["frame"] + p["wait"] + 30), None)
+        pt = point_at(an["points"], frame)
         s_ = stretch_of(pt["wait"] if pt else 40)
         if horizon <= 0:         # auto: the decision (its stretch) and 2 s after it to watch;
             horizon = s_ + (WATCH if horizon == 0 else 1)   # -1: only what the score needs (review)
             job["horizon"] = horizon
         r = self.brancher.run(game["path"], frame, k, horizon, pol, out_dir=out_dir,
-                              progress=lambda f: job.__setitem__("progress", round(f, 3)),
+                              progress=self.progress(job),
                               value_at=(me["port"], [s_]) if V else None)
         q = score(V(r["value_feats"][s_])) if V and s_ in r["value_feats"] else None
         options = []
@@ -697,11 +750,18 @@ class Jobs:
             c = rv["compare"].get(str(frame))
             if c is not None:
                 exp = [o["expected"] for o in options if "expected" in o]
+                by = collections.defaultdict(list)
+                for o in options:
+                    if "expected" in o:
+                        by[o["group"]].append(o["expected"])
+                many = {g_: float(np.mean(v)) for g_, v in by.items() if len(v) > 1}
                 c.update(state="done", model=round(float(np.mean(exp)), 1) if exp else None,
                          you=you.get("expected"),
-                         best=collections.Counter(o["group"] for o in options).most_common(1)[0][0])
+                         best=max(many, key=many.get) if many
+                         else collections.Counter(o["group"] for o in options).most_common(1)[0][0])
                 self.save_review(game, an)
-        (out_dir / "result.json").write_text(json.dumps(job))
+        if out_dir:
+            (out_dir / "result.json").write_text(json.dumps(job))
 
 
 def _lab(self, jid, job, game, an):
@@ -721,7 +781,7 @@ def _lab(self, jid, job, game, an):
     pol = {me["port"]: policy_dir(me["char"]), opp["port"]: opp_policy(opp)}
     states = {int(p): st for p, st in (job.get("states") or {}).items()}
     r = self.brancher.run(game["path"], F, job["k"], job["horizon"], pol, out_dir=out_dir,
-                          progress=lambda f: job.__setitem__("progress", round(f, 3)),
+                          progress=self.progress(job),
                           place=(at, places, states), pads_slp=pads_slp)
     F = r["frame"]   # after the settle into the asked-for states
     mp, op = me["port"], opp["port"]
@@ -756,8 +816,8 @@ def _earlier(self, jid, job, game, an):
     if not self.have_review(game, an):
         self.do_review(dict(), game, an, compare=False)
     rv = self.reviews[game["id"]]
-    pt = next((p for p in an["points"] if p["frame"] <= D < p["frame"] + p["wait"] + 30), None)
-    T = D + stretch_of(pt["wait"] if pt else 40)
+    pt = point_at(an["points"], D)
+    T = min(D + stretch_of(pt["wait"] if pt else 40), an["last"])   # (a moment in the game's last second)
     # earlier decisions: the 3 latest that start 15+ frames before this one and within 3 s
     lo = D - 180
     cands = [p for p in an["points"] if lo <= p["frame"] <= D - 15 and (pt is None or p["frame"] < pt["frame"])]
@@ -773,7 +833,8 @@ def _earlier(self, jid, job, game, an):
     fi = {int(f): i for i, f in enumerate(a["frames"])}
     iD = fi.get(D)
     def realized_real(f0, f1):
-        i, j = fi.get(f0), fi.get(f1)
+        near = lambda f: fi.get(f, int(np.clip(np.searchsorted(a["frames"], f), 0, len(a["frames"]) - 1)))
+        i, j = near(f0), near(f1)
         d = lambda v: float(np.clip(np.diff(v[i:j + 1]), 0, None).sum())
         st = lambda v: float(np.clip(-np.diff(v[i:j + 1]), 0, None).sum())
         return d(a["opct"]) - d(a["pct"]) + 40 * (st(a["ostk"]) - st(a["stk"]))
@@ -787,7 +848,7 @@ def _earlier(self, jid, job, game, an):
         out_dir = HOME / "branches" / sub
         out_dir.mkdir(parents=True, exist_ok=True)
         r = self.brancher.run(game["path"], E, job["k"], steps + 1, pol, out_dir=out_dir,
-                              progress=lambda f, n=n: job.__setitem__("progress", round((n + f) / len(picks), 3)),
+                              progress=self.progress(job, lambda f, n=n: (n + f) / len(picks)),
                               value_at=(mp, [steps]))
         if steps not in r["value_feats"]:
             continue
@@ -840,7 +901,7 @@ def _test(self, jid, job, game, an):
     V = self.value(me["char"])
     if V is None:
         raise RuntimeError(f"No review model for {me['char_name']} yet.")
-    pt = next((p for p in an["points"] if p["frame"] <= F < p["frame"] + p["wait"] + 30), None)
+    pt = point_at(an["points"], F)
     s_ = stretch_of(pt["wait"] if pt else 40)
     if job.get("source") == "you":
         src = game["path"]
@@ -865,7 +926,7 @@ def _test(self, jid, job, game, an):
     pol = {mp: policy_dir(me["char"]), op: opp_policy(opp)}
     horizon = s_ + WATCH
     r = self.brancher.run(game["path"], F, job["k"], horizon, pol, out_dir=out_dir,
-                          progress=lambda f: job.__setitem__("progress", round(f, 3)),
+                          progress=self.progress(job),
                           value_at=(mp, [s_]), force=(mp, str(src), n))
     q = score(V(r["value_feats"][s_]))
     tries = []
@@ -905,7 +966,8 @@ def game_state(game, me_code, frame):
     from peppi_py import read_slippi
     g = read_slippi(game["path"])
     ids = np.asarray(g.frames.id)
-    i = int(np.clip(np.searchsorted(ids, frame), 0, len(ids) - 1))
+    same = np.flatnonzero(ids == frame)      # rollback repeats ids: the last copy is what happened
+    i = int(same[-1]) if len(same) else int(np.clip(np.searchsorted(ids, frame), 0, len(ids) - 1))
     out = []
     for p in game["players"]:
         po = g.frames.ports[p["port"]].leader.post
@@ -1077,7 +1139,7 @@ class App:
         return self.cpu
 
     def cpu_value(self, char):
-        if char not in self.cpu_values:
+        if self.cpu_values.get(char) is None:
             self.cpu_values[char] = load_value(char, "cpu")
         return self.cpu_values[char]
 
@@ -1087,7 +1149,7 @@ class App:
             old.stop()
         self.live.clear()
         me, opp = an["me"], an["opp"]
-        pt = next((p for p in an["points"] if p["frame"] <= frame < p["frame"] + p["wait"] + 30), None)
+        pt = point_at(an["points"], frame)
         bot, kind = live_policy(opp["char"])
         sid = uuid.uuid4().hex[:12]
         sess = LiveSession(self.cpu_models(), g["path"], (me["port"], me["char"]), (opp["port"], opp["char"]),
@@ -1265,6 +1327,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_file((sess.result or {}).get("slp") or "/nonexistent", "application/octet-stream")
             return self.stream_live(sess)
         if p == "/api/games":
+            if parse_qs(urlparse(self.path).query).get("scan") != ["0"]:
+                a.lib.rescan(a.cfg["replay_dir"])     # picks up games played since the last look
             me = a.me()
             return self.send_json(dict(me=me, scanning=a.lib.scanning,
                                        games=[summary(g, me) for g in a.lib.games
@@ -1342,6 +1406,10 @@ class Handler(BaseHTTPRequestHandler):
                 a.cfg["replay_dir"] = d
                 a.lib.rescan(d)
             if "me" in b:
+                if b["me"] != a.cfg.get("me"):    # decision points, ports and reviews are per player
+                    _game_cache.clear()
+                    a.jobs.reviews.clear()
+                    a.pattern_cache.clear()
                 a.cfg["me"] = b["me"]
             if "iso" in b:
                 iso, src, path = find_iso(dict(iso=os.path.expanduser(b["iso"])))
@@ -1351,6 +1419,9 @@ class Handler(BaseHTTPRequestHandler):
                 a.iso, a.iso_from, a.iso_path = iso, src, path
             save_config(a.cfg)
             return self.send_json(dict(ok=True))
+        m = re.fullmatch(r"/api/job/(\w+)/cancel", p)
+        if m:
+            return self.send_json(dict(ok=a.jobs.cancel(m.group(1))))
         if p == "/api/rescan":
             a.lib.rescan(a.cfg["replay_dir"])
             return self.send_json(dict(ok=True))
@@ -1469,6 +1540,7 @@ class Handler(BaseHTTPRequestHandler):
                 missing = [p_ for p_ in rv["points"] if p_["tag"] and not live((rv.get("compare") or {}).get(str(p_["frame"]), {}))]
                 if missing:   # reviewed by the pattern report, or comparisons lost with a restart
                     rv.setdefault("compare", {})
+                    rv.setdefault("id", uuid.uuid4().hex[:12])   # (a review made inside another job has none)
                     for p_ in missing:
                         bj = a.jobs.submit("branch", g, an, frame=p_["frame"], k=16, horizon=-1, review=rv["id"])
                         rv["compare"][str(p_["frame"])] = dict(job=bj["id"], state="queued")
@@ -1478,6 +1550,10 @@ class Handler(BaseHTTPRequestHandler):
             me = an["me"]
             if not value_path(me["char"]):
                 return self.send_json(dict(error=f"No review model for {me['char_name']} yet."), 400)
+            going = next((j for j in list(a.jobs.jobs.values()) if j.get("kind") == "review" and j.get("game") == g["id"]
+                          and j.get("state") in ("queued", "loading", "running")), None)
+            if going:                             # the page was reopened while its review is under way
+                return self.send_json(going)
             return self.send_json(a.jobs.submit("review", g, an))
         return self.send_json(dict(error="not found"), 404)
 
@@ -1501,6 +1577,11 @@ def main():
     a = ap.parse_args()
     import torch
     dev = a.device or ("cuda" if torch.cuda.is_available() and not gpu_in_use() else "cpu")
+    # played-out tries are only reachable from the server run that made them (and a page still open on
+    # it): drop the ones more than a day old
+    for d in (HOME / "branches").glob("*"):
+        if d.is_dir() and time.time() - d.stat().st_mtime > 86400:
+            shutil.rmtree(d, ignore_errors=True)
     Handler.app = App(dev)
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
     print(f"Coach is running: open http://localhost:{a.port}  (models on {dev})", flush=True)

@@ -38,7 +38,7 @@ ATTACKS = {
     "NAIR": "nair", "FAIR": "forward air", "BAIR": "back air", "UAIR": "up air", "DAIR": "down air",
     "NEUTRAL_ATTACK_1": "jab", "DASH_ATTACK": "dash attack", "UPTILT": "up tilt", "DOWNTILT": "down tilt",
     "UPSMASH": "up smash", "DOWNSMASH": "down smash", "GRAB": "grab", "GRAB_RUNNING": "dash grab",
-    "GRAB_WAIT": "grab", "GROUND_ATTACK_UP": "getup attack", "EDGE_ATTACK_SLOW": "ledge attack",
+    "GROUND_ATTACK_UP": "getup attack", "EDGE_ATTACK_SLOW": "ledge attack",
     "EDGE_ATTACK_QUICK": "ledge attack", "THROW_FORWARD": "forward throw", "THROW_BACK": "back throw",
     "THROW_UP": "up throw", "THROW_DOWN": "down throw",
 }
@@ -48,7 +48,7 @@ DEFENSE = {"SHIELD_START": "shield", "SHIELD": "shield", "SHIELD_REFLECT": "powe
            "AIRDODGE": "air dodge", "EDGE_ROLL_SLOW": "ledge roll", "EDGE_ROLL_QUICK": "ledge roll",
            "EDGE_GETUP_SLOW": "ledge getup", "EDGE_GETUP_QUICK": "ledge getup",
            "EDGE_JUMP_1_SLOW": "ledge jump", "EDGE_JUMP_1_QUICK": "ledge jump",
-           "NEUTRAL_GETUP": "get up", "GETUP_ATTACK": "getup attack",
+           "NEUTRAL_GETUP": "get up", "GROUND_GETUP": "get up", "GETUP_ATTACK": "getup attack",
            "TECH_MISS_UP": "missed tech", "TECH_MISS_DOWN": "missed tech", "NEUTRAL_TECH": "tech in place",
            "FORWARD_TECH": "tech roll", "BACKWARD_TECH": "tech roll", "WALL_TECH": "wall tech",
            "GROUND_ROLL_FORWARD_UP": "getup roll", "GROUND_ROLL_BACKWARD_UP": "getup roll",
@@ -119,6 +119,13 @@ def describe(char, states, xs, opp_xs, max_frames=60, max_events=3, with_starts=
     starts = []
     ev, i, n = [], 0, min(len(states), max_frames)
     last, hits = None, 0
+    # a move already under way on the first frame (the frame is in its interruptible tail) is not
+    # part of this choice: the phrase starts with what comes after it. Shielding and moving are
+    # states one stays in by choice, so they are kept.
+    e0 = event(char, states[0]) if n else None
+    if e0 and (e0[0] in ("attack", "special") or (e0[0] == "defend" and e0[1] not in ("shield", "powershield"))):
+        while i < n and (states[i] == states[0] or event(char, states[i]) == e0):
+            i += 1
     while i < n and len(ev) < max_events:
         a = states[i]
         if i and a == states[i - 1]:
@@ -147,7 +154,7 @@ def describe(char, states, xs, opp_xs, max_frames=60, max_events=3, with_starts=
             word = e[1] if abs(dx) < 1.0 else f"{e[1]} {'in' if toward else 'back'}"
             e = (e[0], word)
         if e and last and e[1].split()[0] == last.split()[0] and e[0] == "move":
-            ev[-1] = last = e[1] if len(e[1]) > len(last) else last
+            ev[-1] = last = last if " " in last else e[1]      # keep the first direction (a dash dance starts with it)
         elif e and e[1] != last:
             ev.append(e[1])
             starts.append(start)

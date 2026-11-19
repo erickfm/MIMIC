@@ -145,8 +145,14 @@ class Brancher:
         """policies: {port (0-based): policy dir} for each side the models play from `frame`.
         Returns dict(exact, frames=[...], rollouts=[...]) with per-frame states of both players."""
         with self.lock:
-            return self._run(str(slp), int(frame), int(k), int(horizon), policies, temperature,
-                             out_dir, progress, value_at, place, pads_slp, force)
+            self._sims = []
+            try:
+                return self._run(str(slp), int(frame), int(k), int(horizon), policies, temperature,
+                                 out_dir, progress, value_at, place, pads_slp, force)
+            finally:      # a run that raised (a failed prefix, a cancelled job) leaves no sim behind
+                for sm in self._sims:
+                    sm.close()
+                self._sims = []
 
     def _run(self, slp, F, k, horizon, policies, temperature, out_dir, progress, value_at=None, place=None,
              pads_slp=None, force=None):
@@ -201,6 +207,7 @@ class Brancher:
         # 1) prefix: K sims replay the recording to F; sim 0 also parses its last T frames.
         sims = [MeleeSim(slp, seed=rec_seed[min(rec_seed)], rng="online", **({"iso": self.iso} if self.iso else {}))
                 for _ in range(k)]
+        self._sims = sims
         hist = {s["port"]: [] for s in sides}
         writer = SlpWriter(slp) if out_dir else None
         cur = [None] * k

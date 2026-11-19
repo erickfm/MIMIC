@@ -201,3 +201,19 @@ input[type=text], select { background: var(--bg); border: 1px solid var(--line);
 .side:not(.has-branch) #revSec{flex:1;min-height:0;display:flex;flex-direction:column}
 .side:not(.has-branch) #revSec[hidden]{display:none}
 .side:not(.has-branch) .revlist{max-height:none;flex:1}
+
+/* ghost toggles in the options panel: lit = shown */
+.ghosttoggles{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:2px 0 4px;font-size:12.5px}
+.btn.tiny.gt{opacity:.55;text-decoration:line-through}
+.btn.tiny.gt.on{opacity:1;text-decoration:none}
+.btn.tiny.gt.me.on{color:#4cc9f0;border-color:rgba(76,201,240,.6);background:rgba(76,201,240,.12)}
+.btn.tiny.gt.opp.on{color:#f25f5c;border-color:rgba(242,95,92,.6);background:rgba(242,95,92,.12)}
+
+/* the headline over the options: what to do here */
+.verdict{padding:8px 10px;border-radius:8px;font-size:13.5px;line-height:1.45;margin-bottom:8px;border:1px solid var(--line)}
+.verdict.do{border-color:rgba(87,214,141,.55);background:rgba(87,214,141,.10)}
+.verdict.ok{color:var(--dim)}
+
+/* lab: the left column scrolls as a whole, so the tries list isn't squeezed under the editor card */
+.labcol{overflow:auto}
+.labcol .opts{flex:none;overflow:visible}

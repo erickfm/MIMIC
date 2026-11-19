@@ -138,10 +138,11 @@ runs one RL recipe over a list of BC parents on one GPU.
 
 ## 5. Open (2026-11-17)
 
-- **S + rl-v4 for all 23 characters** (the coach's models, on the coach branch). Done: fox 162–30,
-  falco 169–23, marth 181–11, sheik 178–14 (each vs its BC parent). Puff and Captain Falcon were
-  stopped partway (u100, u65) and 17 characters were never started when the rented box was shut
-  down; the coach uses their rl-v2 models until then (`docs/research-notes-2026-11-17.md`).
+- **S + rl-v4 for all 23 characters** (the coach's models, on the coach branch). Done for 12, each vs
+  its BC parent: fox 162–30, falco 169–23, marth 181–11, sheik 178–14, luigi 143–49, cptfalcon 185–7,
+  puff 170–22, gameandwatch 129–63, ylink 151–41, bowser 139–53, mario 150–42, dk 171–21. The other 11
+  (doc, ganondorf, mewtwo, pikachu, peach, samus, roy, ness, link, yoshi, zelda) use rl-v2
+  (`docs/research-notes-2026-11-17.md`, `-19.md`).
 - **Cond-heads chain order at a real budget.** On the fast proxy the 24 orders span 0.7753–0.7772
   val (current order 0.7766). The four best (cbms, mbsc, bcms, mbcs) played the current order to a
   pooled 383–385; only cbms was above 50% (108–84, p = 0.10). Nothing tested at S 56k; `scmb` stays.

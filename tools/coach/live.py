@@ -155,6 +155,8 @@ class LiveSession:
             fr = self.sim.reset(initial_pads=[pad_from_pre(self.pre[(-123, q, 0)]) if (-123, q, 0) in self.pre else Pad()
                                               for q in range(4)])
             while fr is not None and fr.index < self.start:
+                if self._stop.is_set():
+                    raise RuntimeError("stopped")
                 self.writer.add(fr)
                 if fr.index > self.start - T - 1 and not self.place:
                     self._push(self.parser.parse(fr))
@@ -185,6 +187,7 @@ class LiveSession:
             self.prefix = self._slp_bytes()
             self._set("ready")
         except Exception as e:
+            self._close_sim()
             self._set("error", error=str(e)[:300])
             raise
 
@@ -214,8 +217,7 @@ class LiveSession:
         from branch import ctrl_indices
         from rlvr.sim.batch import pads_from_indices
         try:
-            self._go.wait()
-            if self._stop.is_set():
+            if not self._go.wait(timeout=600) or self._stop.is_set():   # cancelled, or never started
                 self._set("stopped")
                 return
             self._set("live")
@@ -224,16 +226,17 @@ class LiveSession:
             snaps, gs = [], self.parser.parse(self.cur)
             period = 1.0 / (60.0 * self.speed)
             t_next = time.perf_counter()
-            vfeat = None
+            vfeat, written = None, None
             while self.cur.index < self.end and not self._stop.is_set():
-                f = self.cur.index
+                f = written = self.cur.index
                 # this frame's events, as the .slp has them, to the page
                 n0 = len(self.writer.raw)
                 self.writer.add(self.cur)
                 self._emit("f", bytes(self.writer.raw[n0:]))
                 if f < self.moment:
-                    # the lead-in: what really happened
+                    # the lead-in: what really happened (a button tapped while waiting isn't carried over)
                     self._push(gs)
+                    self.latch = 0
                     wire = bytearray(self.rec(f + 1))
                 else:
                     if f == self.moment:
@@ -294,15 +297,25 @@ class LiveSession:
                         time.sleep(t_next - now - 0.002)
                     while time.perf_counter() < t_next:
                         pass
-            n0 = len(self.writer.raw)
-            self.writer.add(self.cur)
-            self._emit("f", bytes(self.writer.raw[n0:]))
+            if self.cur.index != written:      # (the sim ending the game leaves the last frame already written)
+                n0 = len(self.writer.raw)
+                self.writer.add(self.cur)
+                self._emit("f", bytes(self.writer.raw[n0:]))
             snaps.append(self._snap(gs))
-            self.sim.close()
             self._finish(snaps, vfeat)
         except Exception as e:
             self._set("error", error=str(e)[:300])
             raise
+        finally:
+            self._close_sim()
+
+    def _close_sim(self):
+        sim, self.sim = getattr(self, "sim", None), None
+        if sim is not None:
+            try:
+                sim.close()
+            except Exception:
+                pass
 
     def _snap(self, gs):
         return {p: (float(gs.players[p + 1].percent), int(gs.players[p + 1].stock))
