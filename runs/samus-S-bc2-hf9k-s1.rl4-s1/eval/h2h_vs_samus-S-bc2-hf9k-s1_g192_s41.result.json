@@ -1,0 +1,21 @@
+{
+ "a": "samus-S-bc2-hf9k-s1.rl4-s1",
+ "b": "samus-S-bc2-hf9k-s1",
+ "games": 192,
+ "seed": 41,
+ "precision": "bf16",
+ "templates": "replays_doc_rt",
+ "a_wins": 166,
+ "b_wins": 26,
+ "draws": 0,
+ "a_win_rate": 0.8646,
+ "wilson95": [
+  0.809,
+  0.9059
+ ],
+ "p_two_sided": 3.683955885781454e-26,
+ "stock_margin_a": 1.526,
+ "seconds": 543,
+ "commit": "25c378b-dirty",
+ "finished": "2026-11-21T00:53:26+00:00"
+}

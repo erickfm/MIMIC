@@ -1,0 +1,21 @@
+{
+ "a": "peach-S-bc2-hf11k-s1.rl4-s1",
+ "b": "peach-S-bc2-hf11k-s1",
+ "games": 192,
+ "seed": 41,
+ "precision": "bf16",
+ "templates": "replays_doc_rt",
+ "a_wins": 178,
+ "b_wins": 14,
+ "draws": 0,
+ "a_win_rate": 0.9271,
+ "wilson95": [
+  0.8813,
+  0.9561
+ ],
+ "p_two_sided": 2.25618240631557e-37,
+ "stock_margin_a": 1.745,
+ "seconds": 501,
+ "commit": "25c378b-dirty",
+ "finished": "2026-11-20T20:30:49+00:00"
+}

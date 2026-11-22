@@ -1,0 +1,80 @@
+{
+ "name": "link-S-bc2-hf3k-s1.rl4-lr1e5-u400-s1",
+ "stage": "rl",
+ "recipe": "recipes/rl-v4.yaml",
+ "tag": "lr1e5-u400",
+ "overrides": [
+  "lr=1e-5",
+  "updates=400"
+ ],
+ "seed": 1,
+ "parent": "link-S-bc2-hf3k-s1",
+ "char": "link",
+ "commit": "25c378b-dirty",
+ "host": "aurora",
+ "started": "2026-11-21T14:59:46+00:00",
+ "status": "done",
+ "recipe_resolved": {
+  "tag": "rl4",
+  "stage": "rl",
+  "templates": "replays_doc_rt",
+  "args": {
+   "vr": "stock_delta:1,damage_delta:1",
+   "updates": 400,
+   "frames-per-update": 16384,
+   "ppo-epochs": 4,
+   "lr": "1e-5",
+   "kl-beta": 0.0,
+   "global-kl-beta": 0.01,
+   "envs": 64,
+   "workers": 16,
+   "ppo-amp": true,
+   "compile-learner": true
+  },
+  "file": "recipes/rl-v4.yaml"
+ },
+ "cmd": [
+  "python3",
+  "tools/sim_rl.py",
+  "--policy-dir",
+  "/home/erick/projects/MIMIC/runs/link-S-bc2-hf3k-s1/policy",
+  "--templates",
+  "replays_doc_rt",
+  "--char",
+  "LINK",
+  "--out-dir",
+  "/home/erick/projects/MIMIC/runs/link-S-bc2-hf3k-s1.rl4-lr1e5-u400-s1/rl",
+  "--seed",
+  "1",
+  "--vr",
+  "stock_delta:1,damage_delta:1",
+  "--updates",
+  "400",
+  "--frames-per-update",
+  "16384",
+  "--ppo-epochs",
+  "4",
+  "--lr",
+  "1e-5",
+  "--kl-beta",
+  "0.0",
+  "--global-kl-beta",
+  "0.01",
+  "--envs",
+  "64",
+  "--workers",
+  "16",
+  "--ppo-amp",
+  "--compile-learner"
+ ],
+ "resumed": [
+  {
+   "at": "2026-11-21T17:06:26+00:00",
+   "from_ckpt": "runs/link-S-bc2-hf3k-s1.rl4-lr1e5-u400-s1/rl/rl_u0120.pt",
+   "reason": "power loss 2026-11-21 08:36 PST"
+  }
+ ],
+ "policy_from": "runs/link-S-bc2-hf3k-s1.rl4-lr1e5-u400-s1/rl/rl_u0400.pt",
+ "finished": "2026-11-21T20:46:38+00:00",
+ "resumed_wall_min": 220.2
+}

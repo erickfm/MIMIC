@@ -1,0 +1,21 @@
+{
+ "a": "ness-S-bc2-hf3k-s1.rl4-lr1e5-u400-s1",
+ "b": "ness-S-bc2-hf3k-s1.rl2-s1",
+ "games": 192,
+ "seed": 41,
+ "precision": "bf16",
+ "templates": "replays_doc_rt",
+ "a_wins": 129,
+ "b_wins": 63,
+ "draws": 0,
+ "a_win_rate": 0.6719,
+ "wilson95": [
+  0.6027,
+  0.7344
+ ],
+ "p_two_sided": 2.183867335911376e-06,
+ "stock_margin_a": 0.573,
+ "seconds": 478,
+ "commit": "25c378b-dirty",
+ "finished": "2026-11-21T14:52:38+00:00"
+}

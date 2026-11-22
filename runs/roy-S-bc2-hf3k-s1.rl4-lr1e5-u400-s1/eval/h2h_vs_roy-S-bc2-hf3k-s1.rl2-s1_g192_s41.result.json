@@ -1,0 +1,21 @@
+{
+ "a": "roy-S-bc2-hf3k-s1.rl4-lr1e5-u400-s1",
+ "b": "roy-S-bc2-hf3k-s1.rl2-s1",
+ "games": 192,
+ "seed": 41,
+ "precision": "bf16",
+ "templates": "replays_doc_rt",
+ "a_wins": 141,
+ "b_wins": 51,
+ "draws": 0,
+ "a_win_rate": 0.7344,
+ "wilson95": [
+  0.6677,
+  0.7918
+ ],
+ "p_two_sided": 5.947693119558102e-11,
+ "stock_margin_a": 0.802,
+ "seconds": 289,
+ "commit": "25c378b-dirty",
+ "finished": "2026-11-21T09:16:21+00:00"
+}

@@ -1,0 +1,21 @@
+{
+ "a": "ganondorf-S-bc2-hf3k-s1.rl4-s1",
+ "b": "ganondorf-S-bc2-hf3k-s1",
+ "games": 192,
+ "seed": 41,
+ "precision": "bf16",
+ "templates": "replays_doc_rt",
+ "a_wins": 138,
+ "b_wins": 54,
+ "draws": 0,
+ "a_win_rate": 0.7188,
+ "wilson95": [
+  0.6513,
+  0.7776
+ ],
+ "p_two_sided": 1.1470962400513935e-09,
+ "stock_margin_a": 0.938,
+ "seconds": 339,
+ "commit": "25c378b-dirty",
+ "finished": "2026-11-20T11:52:02+00:00"
+}

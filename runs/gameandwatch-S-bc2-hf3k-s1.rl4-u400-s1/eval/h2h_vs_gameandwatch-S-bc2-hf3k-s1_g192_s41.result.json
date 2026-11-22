@@ -1,0 +1,21 @@
+{
+ "a": "gameandwatch-S-bc2-hf3k-s1.rl4-u400-s1",
+ "b": "gameandwatch-S-bc2-hf3k-s1",
+ "games": 192,
+ "seed": 41,
+ "precision": "bf16",
+ "templates": "replays_doc_rt",
+ "a_wins": 137,
+ "b_wins": 55,
+ "draws": 0,
+ "a_win_rate": 0.7135,
+ "wilson95": [
+  0.6459,
+  0.7728
+ ],
+ "p_two_sided": 2.924256039228829e-09,
+ "stock_margin_a": 0.911,
+ "seconds": 350,
+ "commit": "25c378b-dirty",
+ "finished": "2026-11-20T05:55:11+00:00"
+}

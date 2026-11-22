@@ -19,6 +19,7 @@ Needs the GPU to itself: run it only once the queue has finished.
   python3 tools/coach/after_queue.py --dry-run     # what it would do
   python3 tools/coach/after_queue.py               # all characters with an RL run
   python3 tools/coach/after_queue.py --chars FALCO FOX
+  python3 tools/coach/after_queue.py --chars GAMEANDWATCH --policy GAMEANDWATCH=runs/<run>/policy
 """
 import argparse, json, os, shutil, subprocess, sys, tarfile
 from pathlib import Path
@@ -124,6 +125,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--chars", nargs="*")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--policy", action="append", default=[], metavar="CHAR=DIR",
+                    help="use this policy for CHAR instead of its newest RL run (e.g. the winner of a seed h2h)")
     ap.add_argument("--device", default=None,
                     help="cpu: run it while the GPU is busy (slower; start it with CUDA_VISIBLE_DEVICES= and nice)")
     a = ap.parse_args()
@@ -131,9 +134,10 @@ def main():
     chars = a.chars or sorted(RUN_CHAR)
     done = json.loads(POLICIES.read_text()) if POLICIES.exists() else {}
     dev = ["--device", a.device] if a.device else []
+    over = dict(x.split("=", 1) for x in a.policy)
     report = {}
     for char in chars:
-        pol = rl_policy(char)
+        pol = over.get(char) or rl_policy(char)
         if not pol:
             print(f"{char}: no RL run yet", flush=True)
             continue
