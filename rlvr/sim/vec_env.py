@@ -7,7 +7,10 @@
   GPU: the calling process holds one BatchedPolicy per character and advances all of that
        character's (env, side) slots in one forward + one vectorized sample per step.
 
-Templates are fixed per env (env i uses templates[i % len]); each episode gets a fresh seed.
+Templates are fixed per env (env i uses templates[i % len]); each episode gets a fresh seed. With
+matchups=dict(chars=[...], dir=...), every episode instead plays env i's template with each player's
+character drawn uniformly from chars (a fresh copy written to dir/env{i}.slp); the policies don't change,
+since a policy name is a slot role, and the game state tells the model which characters are playing.
 Batched decisions equal the per-env PlayerState + decode_and_press loop exactly (argmax, fp32;
 checked 2026-10-20, 4 envs x 1,623 frames, 0 differing bytes).
 """
@@ -77,12 +80,16 @@ def _worker(wid, env_ids, envs, spec, conn, opts):
         vr = _Shm(*spec["vr"][:2], name=spec["vr"][2])
     ctxs = {ch: _make_ctx(load_inference_context(d), _Cfg(n)) for ch, (d, n) in spec["ctx"].items()}
     rng = random.Random(opts["seed"] * 1000 + wid)
+    mu = opts.get("matchups")
+    if mu:   # its own stream, so the sim seeds match a run without matchups
+        from sim_h2h import make_matchup
+        mrng = random.Random(opts["seed"] * 1000 + wid + 7919)
     builds = (build_frame, build_frame_p2)
     S = {}
     for e in env_ids:
         t = envs[e]["template"]
         S[e] = dict(sim=MeleeSim(t, rng=opts["rng"]), parser=None, writer=None, episodes=0,
-                    gs=None, t=t)
+                    gs=None, t=t, base=t, chars=list(envs[e]["chars"]))
         if vr_ids:   # one module per VR for each side, rewarding that side's player
             S[e]["vr"] = [[VRS[i](self_port=port + 1) for i in vr_ids] for port, _ in envs[e]["players"]]
         if ivs:      # (port, rule) for each side whose policy is intervened on
@@ -93,6 +100,11 @@ def _worker(wid, env_ids, envs, spec, conn, opts):
     def start(e):
         s = S[e]
         s["sim"].seed = rng.getrandbits(32)
+        if mu:   # a new random matchup on env e's template
+            s["chars"] = [mrng.choice(mu["chars"]), mrng.choice(mu["chars"])]
+            s["t"] = os.path.join(mu["dir"], f"env{e:03d}.slp")
+            make_matchup(s["base"], s["chars"][0], s["chars"][1], s["t"])
+            s["sim"].template = str(Path(s["t"]).resolve())
         s["parser"] = SlippiParser(s["t"])
         s["writer"] = SlpWriter(s["t"]) if opts["record_dir"] else None
         if vr_ids or ivs:
@@ -134,6 +146,7 @@ def _worker(wid, env_ids, envs, spec, conn, opts):
         s = S[e]
         gs = s["gs"]
         res = dict(env=e, episode=s["episodes"], seed=s["sim"].seed, frames=int(gs.frame) if gs else 0,
+                   chars=list(s["chars"]),   # per side, in envs[e]["players"] order
                    final={ch: (int(gs.players[p + 1].stock), float(gs.players[p + 1].percent))
                           for p, ch in envs[e]["players"]} if gs else {})
         if s.get("iv"):   # frames each intervention changed, per port
@@ -188,7 +201,7 @@ class _Cfg:   # what _make_ctx reads from a model config
 class VecSim:
     def __init__(self, templates, policies, n_envs, n_workers, rng="online", seed=0, temperature=1.0,
                  record_dir=None, max_frames=0, amp=True, compile=True, device="cuda", assign=None,
-                 vr_ids=None):
+                 vr_ids=None, matchups=None):
         """policies: {name: checkpoint dir, or dict(dir=..., char=..., amp=..., compile=...)}; a
         plain name is the CHARACTER it plays. templates: 1v1 .slp paths (cycled over envs).
         assign(env, side, char) -> policy name for that slot (default: the character's name).
@@ -254,7 +267,11 @@ class VecSim:
         self.on_decide = None   # hook(policy_name, (S, 4) head indices, BatchedPolicy) per step
         spec = dict(feats={k: v.spec() for k, v in self.feats.items()}, pads=self.pads.spec(),
                     info=self.info.spec(), vr=self.vr.spec(), ctx=ctx_spec)
+        if matchups:
+            os.makedirs(matchups["dir"], exist_ok=True)
+            matchups = dict(chars=list(matchups["chars"]), dir=str(Path(matchups["dir"]).resolve()))
         opts = dict(rng=rng, seed=seed, record_dir=record_dir, max_frames=max_frames, vr_ids=self.vr_ids,
+                    matchups=matchups,
                     interventions={k: v["intervention"] for k, v in policies.items() if v.get("intervention")})
         if record_dir:
             os.makedirs(record_dir, exist_ok=True)

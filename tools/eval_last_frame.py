@@ -24,6 +24,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import train as T
 from mimic import model as M
+from mimic.dataset import _orig_dtypes, _cast
 
 KEYS = ["stage", "self_character", "opp_character", "self_action", "opp_action", "self_numeric",
         "opp_numeric", "self_flags", "opp_flags", "self_controller", "self_port", "opp_port"]
@@ -102,9 +103,10 @@ def main():
                 if sname not in shards:
                     shards[sname] = torch.load(Path(args.data_dir) / sname, weights_only=True, mmap=True)
                 sh = shards[sname]
+                sdt, tdt = _orig_dtypes(sh)      # compact all-character shards store small dtypes
                 for k in KEYS:
-                    st[k].append(sh["states"][k][t - ctx + 1: t + 1])
-                tl.append({k: v[t: t + 1] for k, v in sh["targets"].items()})
+                    st[k].append(_cast(sh["states"][k][t - ctx + 1: t + 1], sdt.get(k)))
+                tl.append({k: _cast(v[t: t + 1], tdt.get(k)) for k, v in sh["targets"].items()})
             st = {k: torch.stack(v).to(dev) for k, v in st.items()}
             tt = {k: torch.stack([d[k] for d in tl]).to(dev) for k in tl[0]}
             xy = torch.stack([tt["main_x"], tt["main_y"]], -1)

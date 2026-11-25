@@ -1,0 +1,31 @@
+# All-character M (2026-11-25): bc-M-v3 on every character's master-rank data (allchar: 23 characters,
+# ~2.75B frames, Fox ~37%), normalized with Fox's mimic_norm.json. 280k steps = ~14 passes over the frames,
+# about what the per-character recipes give (Fox M 56k on 447M frames: ~17; Falco M 28k on 270M: ~14).
+# --mix-shards 8: batches mix 8 shards (characters) instead of one; validation mixes 32.
+tag: bcall1
+stage: bc
+scale: M
+data: allchar
+steps: 280000
+eff_batch: 768
+max_local_batch: 384
+export: last                # policy = the final step checkpoint (no averaging)
+args:
+  model: M
+  encoder: mimic_flat
+  stick-clusters: hal37
+  mimic-controller-encoding: true
+  self-inputs: true
+  reaction-delay: 0
+  cond-heads: true
+  optimizer: muon
+  muon-lr: 0.01
+  lr: 3.0e-4
+  cosine-min-lr: 1.0e-6
+  no-warmup: true
+  weight-decay: 0.01
+  grad-clip-norm: 1.0
+  dropout: 0.2
+  val-frac: 0.025
+  lean-metrics: true
+  mix-shards: 8

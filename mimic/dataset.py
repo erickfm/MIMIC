@@ -19,6 +19,20 @@ from torch.utils.data import IterableDataset, get_worker_info
 from .features import encode_controller_onehot
 
 
+def _orig_dtypes(shard) -> Tuple[Dict[str, torch.dtype], Dict[str, torch.dtype]]:
+    """Compact shards (tools/build_allchar_shards.py) store integer-valued tensors in small dtypes and record
+    each one's original dtype in shard["orig_dtypes"] as {"states.key" | "targets.key": "float32", ...}."""
+    st, tg = {}, {}
+    for k, v in shard.get("orig_dtypes", {}).items():
+        group, key = k.split(".", 1)
+        (st if group == "states" else tg)[key] = getattr(torch, v)
+    return st, tg
+
+
+def _cast(t: torch.Tensor, dtype) -> torch.Tensor:
+    return t if dtype is None else t.to(dtype)
+
+
 class StreamingMeleeDataset(IterableDataset):
     """Streams pretokenized .pt shards for training.
 
@@ -56,6 +70,7 @@ class StreamingMeleeDataset(IterableDataset):
         # windows, so every position has exactly the history it has live (see _iter_whole_games)
         self._whole_games    = kwargs.pop("whole_games", False)
         self._frame_budget   = kwargs.pop("frame_budget", None)
+        self._mix_shards     = kwargs.pop("mix_shards", 1)   # interleave windows from this many shards
 
         with open(self.data_dir / "norm_stats.json") as fh:
             self.norm_stats: Dict[str, Tuple[float, float]] = json.load(fh)
@@ -92,6 +107,55 @@ class StreamingMeleeDataset(IterableDataset):
     # ------------------------------------------------------------------
     # Per-game shards (from upload_dataset.py)
     # ------------------------------------------------------------------
+    def _shard_windows(self, path):
+        """Load one shard and draw its random windows: (states, targets, state dtypes, target dtypes,
+        shuffled window start frames)."""
+        W, R = self.sequence_length, self.reaction_delay
+        shard = torch.load(path, weights_only=True, mmap=True)
+        offsets = shard["offsets"]
+        n_games = shard["n_games"]
+        states = shard["states"]
+        targets = shard["targets"]
+        st_dt, tg_dt = _orig_dtypes(shard)
+
+        game_ranges: List[Tuple[int, int]] = []  # (start, max_w) per valid game
+        skipped_games = 0
+        for g in range(n_games):
+            start = offsets[g].item()
+            end = offsets[g + 1].item()
+            n_frames = end - start
+            max_w = n_frames - W - R
+            if max_w < 0:
+                skipped_games += 1
+                continue
+            # Character filter: skip games where self isn't the target character
+            if self._char_filter is not None:
+                if states["self_character"][start].item() != self._char_filter:
+                    skipped_games += 1
+                    continue
+            game_ranges.append((start, max_w))
+        if skipped_games > 0 and n_games > 0:
+            pct = 100 * skipped_games / n_games
+            if pct > 5:
+                import warnings
+                warnings.warn(
+                    f"seq_len={W}: skipped {skipped_games}/{n_games} games "
+                    f"({pct:.0f}%) in {path.name} — too short for context window",
+                    stacklevel=2,
+                )
+
+        # Random window sampling: N random windows per game per shard visit.
+        # HAL samples one random window per __getitem__ call; across training
+        # each game is visited ~5000 times. We amortize shard loading by
+        # sampling multiple random windows per game per visit.
+        windows_per_game = max(1, min(100, max_w // 2)) if game_ranges else 1
+        window_indices = []
+        for game_start, max_w in game_ranges:
+            for _ in range(windows_per_game):
+                window_indices.append(game_start + random.randint(0, max_w))
+        random.shuffle(window_indices)
+        return states, targets, st_dt, tg_dt, window_indices
+
     def _iter_pergame(self):
         files = list(self.files)
         rng = random.Random(42)
@@ -100,57 +164,25 @@ class StreamingMeleeDataset(IterableDataset):
         random.shuffle(files)
 
         W, R = self.sequence_length, self.reaction_delay
+        # mix_shards K > 1: draw windows from K shards at once and interleave them, so a batch isn't all one
+        # shard (with an all-character dataset, one shard = one character). K = 1 is the original order.
+        K = max(1, self._mix_shards)
 
-        for path in files:
-            shard = torch.load(path, weights_only=True, mmap=True)
-            offsets = shard["offsets"]
-            n_games = shard["n_games"]
-            states = shard["states"]
-            targets = shard["targets"]
-
-            game_ranges: List[Tuple[int, int]] = []  # (start, max_w) per valid game
-            skipped_games = 0
-            for g in range(n_games):
-                start = offsets[g].item()
-                end = offsets[g + 1].item()
-                n_frames = end - start
-                max_w = n_frames - W - R
-                if max_w < 0:
-                    skipped_games += 1
-                    continue
-                # Character filter: skip games where self isn't the target character
-                if self._char_filter is not None:
-                    if states["self_character"][start].item() != self._char_filter:
-                        skipped_games += 1
-                        continue
-                game_ranges.append((start, max_w))
-            if skipped_games > 0 and n_games > 0:
-                pct = 100 * skipped_games / n_games
-                if pct > 5:
-                    import warnings
-                    warnings.warn(
-                        f"seq_len={W}: skipped {skipped_games}/{n_games} games "
-                        f"({pct:.0f}%) in {path.name} — too short for context window",
-                        stacklevel=2,
-                    )
-
-            # Random window sampling: N random windows per game per shard visit.
-            # HAL samples one random window per __getitem__ call; across training
-            # each game is visited ~5000 times. We amortize shard loading by
-            # sampling multiple random windows per game per visit.
-            windows_per_game = max(1, min(100, max_w // 2)) if game_ranges else 1
-            window_indices = []
-            for game_start, max_w in game_ranges:
-                for _ in range(windows_per_game):
-                    window_indices.append(game_start + random.randint(0, max_w))
-            random.shuffle(window_indices)
-            for abs_start in window_indices:
+        for i in range(0, len(files), K):
+            group = [self._shard_windows(p) for p in files[i:i + K]]
+            if K == 1:
+                order = [(0, a) for a in group[0][4]]
+            else:
+                order = [(j, a) for j, g in enumerate(group) for a in g[4]]
+                random.shuffle(order)
+            for j, abs_start in order:
+                states, targets, st_dt, tg_dt = group[j][:4]
                 _sk = self._state_keys
                 if _sk is not None:
-                    state = {k: states[k][abs_start: abs_start + W] for k in _sk}
+                    state = {k: _cast(states[k][abs_start: abs_start + W], st_dt.get(k)) for k in _sk}
                 else:
-                    state = {k: v[abs_start: abs_start + W] for k, v in states.items()}
-                target = {k: v[abs_start + R: abs_start + W + R] for k, v in targets.items()}
+                    state = {k: _cast(v[abs_start: abs_start + W], st_dt.get(k)) for k, v in states.items()}
+                target = {k: _cast(v[abs_start + R: abs_start + W + R], tg_dt.get(k)) for k, v in targets.items()}
                 # HAL-style: encode controller as one-hot vector (only if not pre-encoded in shard)
                 if (self._hal_ctrl_enc and self._combo_map is not None
                         and "self_controller" not in state
@@ -187,6 +219,7 @@ class StreamingMeleeDataset(IterableDataset):
         for path in files:
             shard = torch.load(path, weights_only=True, mmap=True)
             offsets, states, targets = shard["offsets"], shard["states"], shard["targets"]
+            st_dt, tg_dt = _orig_dtypes(shard)
             if "self_controller" not in states:
                 raise RuntimeError(f"{path.name}: whole-game mode needs pre-encoded self_controller")
             buckets: Dict[int, List[Tuple[int, int]]] = {}
@@ -215,6 +248,8 @@ class StreamingMeleeDataset(IterableDataset):
                     for k, v in targets.items():
                         tg[k][b, :n] = v[start + R:start + R + n]
                     mask[b, :n] = 1.0
+                st = {k: _cast(v, st_dt.get(k)) for k, v in st.items()}
+                tg = {k: _cast(v, tg_dt.get(k)) for k, v in tg.items()}
                 tg["loss_mask"] = mask
                 yield st, tg
 

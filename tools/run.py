@@ -45,7 +45,8 @@ CHARS = {"fox": "FOX", "falco": "FALCO", "marth": "MARTH", "sheik": "SHEIK", "ze
          "pikachu": "PIKACHU", "samus": "SAMUS", "yoshi": "YOSHI", "ganondorf": "GANONDORF",
          "doc": "DOC", "mario": "MARIO", "link": "LINK", "ylink": "YLINK", "roy": "ROY", "dk": "DK",
          "bowser": "BOWSER", "ness": "NESS", "mewtwo": "MEWTWO", "gameandwatch": "GAMEANDWATCH",
-         "kirby": "KIRBY", "pichu": "PICHU", "popo": "POPO"}
+         "kirby": "KIRBY", "pichu": "PICHU", "popo": "POPO",
+         "all": "ALL"}   # the all-character model: sim_rl draws a random matchup per episode
 H2H_DEFAULTS = dict(games=192, seed=41, envs=48, workers=16, templates="replays_doc_rt")
 
 
@@ -166,7 +167,10 @@ def cmd_launch(a):
     write_run(name, info)
     print(f"{name}: {info['status']} in {info['wall_min']} min")
     if ok and r["stage"] == "rl":
-        h2h(name, a.parent, **H2H_DEFAULTS)
+        if info["char"] == "all":   # all-character runs: per-character h2hs (run.py h2h A B --char C)
+            print("all-character RL: no default h2h vs the parent; run per-character h2hs")
+        else:
+            h2h(name, a.parent, **H2H_DEFAULTS)
     cmd_registry(None)
 
 
@@ -236,12 +240,17 @@ def launch_rl(r, a, name, rd, info):
 
 # ── h2h ─────────────────────────────────────────────────────────────────────
 
-def h2h(a_name, b_name, games, seed, envs, workers, templates):
+def h2h(a_name, b_name, games, seed, envs, workers, templates, char=None):
+    """char: the character both play (a ditto), default A's; needed when A is the all-character model."""
     ra, rb = read_run(a_name), read_run(b_name)
-    char = CHARS[ra["char"]]
+    override = char
+    char = CHARS[char or (ra["char"] if ra["char"] != "all" else rb["char"])]
+    if char == "ALL":
+        sys.exit("h2h between two all-character runs needs --char")
     ev = run_dir(a_name) / "eval"
     ev.mkdir(exist_ok=True)
-    stem = f"h2h_vs_{b_name}_g{games}_s{seed}"
+    named = bool(override) or ra["char"] == "all"   # name the character in the file when it isn't A's own
+    stem = f"h2h_{char.lower()}_vs_{b_name}_g{games}_s{seed}" if named else f"h2h_vs_{b_name}_g{games}_s{seed}"
     full = ev / f"{stem}.json"
     cmd = ["python3", "tools/sim_h2h.py", "--char", char,
            "--a", f"A={run_dir(a_name)}/policy:bf16", "--b", f"B={run_dir(b_name)}/policy:bf16",
@@ -251,7 +260,7 @@ def h2h(a_name, b_name, games, seed, envs, workers, templates):
         print(f"h2h {a_name} vs {b_name} FAILED (see {ev / (stem + '.log')})")
         return
     rep = json.loads(full.read_text())["report"]
-    res = dict(a=a_name, b=b_name, games=games, seed=seed, precision="bf16", templates=templates,
+    res = dict(a=a_name, b=b_name, char=char, games=games, seed=seed, precision="bf16", templates=templates,
                a_wins=rep["a_wins"], b_wins=rep["b_wins"], draws=rep["draws"],
                a_win_rate=round(rep["a_win_rate"], 4), wilson95=[round(x, 4) for x in rep["wilson95"]],
                p_two_sided=rep["p_two_sided"], stock_margin_a=round(rep["mean_stock_margin_a"], 3),
@@ -262,7 +271,7 @@ def h2h(a_name, b_name, games, seed, envs, workers, templates):
 
 
 def cmd_h2h(a):
-    h2h(a.a, a.b, a.games, a.seed, a.envs, a.workers, a.templates)
+    h2h(a.a, a.b, a.games, a.seed, a.envs, a.workers, a.templates, char=a.char)
     cmd_registry(None)
 
 
@@ -335,6 +344,8 @@ def main():
     p.add_argument("b")
     for k, v in H2H_DEFAULTS.items():
         p.add_argument(f"--{k}", type=type(v), default=v)
+    p.add_argument("--char", help="character both play (run-name form, e.g. falco); default A's, or B's if A "
+                                  "is the all-character model")
     p.set_defaults(fn=cmd_h2h)
     p = sub.add_parser("register", help="add a run made before this tool, or relink an existing run's policy")
     p.add_argument("name")

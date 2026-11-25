@@ -316,8 +316,10 @@ def get_datasets(data_dir, no_opp_inputs=False, no_self_inputs=True,
                   rank=0, world_size=1,
                   hal_controller_encoding=False,
                   controller_combo_map=None, n_controller_combos=5,
-                  character_filter=None):
+                  character_filter=None, mix_shards=1):
     _log(f"  Using streaming dataset from {data_dir}")
+    if mix_shards > 1:
+        _log(f"  Mixing windows from {mix_shards} shards at a time")
     if character_filter is not None:
         _log(f"  Character filter: self_character={character_filter}")
     ctrl_kw = dict(
@@ -339,6 +341,7 @@ def get_datasets(data_dir, no_opp_inputs=False, no_self_inputs=True,
         rank=rank,
         world_size=world_size,
         character_filter=character_filter,
+        mix_shards=mix_shards,
         **ctrl_kw,
     )
     train_ds._state_keys = _HAL_STATE_KEYS
@@ -351,6 +354,8 @@ def get_datasets(data_dir, no_opp_inputs=False, no_self_inputs=True,
         world_size=world_size,
         distributed=False,  # all ranks see all val data — prevents DDP deadlock
         character_filter=character_filter,
+        mix_shards=max(mix_shards, 32) if mix_shards > 1 else 1,   # a val pass reads only MAX_VAL_BATCHES
+        # batches, so mixing many shards keeps one pass from being a few characters
         **ctrl_kw,
     )
     val_ds._state_keys = _HAL_STATE_KEYS
@@ -507,6 +512,7 @@ def train(epochs: int = None, max_steps: int = None, max_samples: int = MAX_SAMP
           reaction_delay_override: int = None,
           hal_controller_encoding: bool = False,
           character_filter: int = None,
+          mix_shards: int = 1,
           input_gate_l1: float = 0.0,
           cond_heads: bool = True,
           relpos_impl: str = "fp32",
@@ -592,7 +598,8 @@ def train(epochs: int = None, max_steps: int = None, max_samples: int = MAX_SAMP
                               hal_controller_encoding=hal_controller_encoding,
                               controller_combo_map=_combo_map,
                               n_controller_combos=_n_combos,
-                              character_filter=character_filter)
+                              character_filter=character_filter,
+                              mix_shards=mix_shards)
     n_train = len(ds)
     n_val   = len(val_ds)
     n_train_games = getattr(ds, "n_games", len(getattr(ds, "files", [])))
@@ -1459,6 +1466,9 @@ if __name__ == "__main__":
                         help="One-hot controller feedback encoding (requires controller_combos.json)")
     parser.add_argument("--character-filter", type=int, default=None,
                         help="Only train on games where self_character matches this index (e.g. 1 for Fox)")
+    parser.add_argument("--mix-shards", type=int, default=1,
+                        help="Interleave windows from this many shards per DataLoader worker (default 1: one shard "
+                             "at a time, so a batch is one shard; with an all-character dataset, one character)")
     args = parser.parse_args()
     CKPT_DIR = args.ckpt_dir
 
@@ -1509,6 +1519,7 @@ if __name__ == "__main__":
         reaction_delay_override=args.reaction_delay,
         hal_controller_encoding=args.mimic_controller_encoding,
         character_filter=args.character_filter,
+        mix_shards=args.mix_shards,
         input_gate_l1=args.input_gate_l1,
         cond_heads=args.cond_heads,
         relpos_impl=args.relpos_impl,

@@ -43,11 +43,21 @@ sys.path.insert(0, str(ROOT)); sys.path.insert(0, str(ROOT / "tools"))
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":0:0")
 
 
+# The characters of the all-character dataset (tools/build_allchar_shards.py): every character but Ice Climbers
+# (no Nana input, and the sim can't run them), Kirby and Pichu (no master-rank data).
+ALL_CHARS = ["FOX", "FALCO", "MARTH", "SHEIK", "JIGGLYPUFF", "CPTFALCON", "PEACH", "SAMUS", "LUIGI", "PIKACHU",
+             "DK", "DOC", "YOSHI", "GANONDORF", "LINK", "BOWSER", "GAMEANDWATCH", "MARIO", "ROY", "NESS", "YLINK",
+             "MEWTWO", "ZELDA"]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--policy-dir", required=True, help="hf-style dir: model.pt + norm JSONs")
     ap.add_argument("--templates", required=True, help="1v1 .slp templates (made into dittos of --char)")
-    ap.add_argument("--char", default="FOX", help="libmelee character both sides play (the policy's character)")
+    ap.add_argument("--char", default="FOX",
+                    help="libmelee character both sides play (the policy's character); ALL, or a comma list, "
+                         "for an all-character model: every episode draws each player's character uniformly "
+                         "from the list (ALL = the 23 characters of the all-character dataset)")
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--envs", type=int, default=64)
     ap.add_argument("--workers", type=int, default=16)
@@ -154,11 +164,14 @@ def main():
         learner.load_state_dict(rck["model_state_dict"])
         start = rck["rl"]["update"] + 1
 
+    mu_chars = None
+    if a.char.upper() == "ALL" or "," in a.char:
+        mu_chars = ALL_CHARS if a.char.upper() == "ALL" else [c.strip().upper() for c in a.char.split(",")]
     tdir = out / "templates"
     tdir.mkdir(exist_ok=True)
     templates = []
     for src in sorted(Path(a.templates).glob("*.slp")):
-        make_ditto(src, a.char, tdir / src.name)
+        make_ditto(src, mu_chars[0] if mu_chars else a.char, tdir / src.name)   # matchups: redrawn per episode
         templates.append(tdir / src.name)
     assign = lambda e, side, ch: ("LEARN", "OPP")[(e + side) % 2]
     vr_ids, vr_w = [], []
@@ -183,7 +196,8 @@ def main():
     scale_seen = np.zeros(len(vr_ids), bool)
     v = VecSim(templates, {"LEARN": dict(dir=a.policy_dir, model=learner, cfg=cfg, amp=True, compile=a.compile_learner),
                            "OPP": dict(dir=a.policy_dir, amp=True, compile=True)},
-               a.envs, a.workers, rng=a.rng, seed=a.seed, assign=assign, vr_ids=vr_ids)
+               a.envs, a.workers, rng=a.rng, seed=a.seed, assign=assign, vr_ids=vr_ids,
+               matchups=dict(chars=mu_chars, dir=out / "matchups") if mu_chars else None)
 
     # One tracker per learner slot; where that slot's player sits in the env.
     slots = []
@@ -280,7 +294,12 @@ def main():
             fin = {r["env"]: r for r in new}
             for r in new:   # rollout games are games against frozen BC
                 ls, os_ = r["final"]["LEARN"][0], r["final"]["OPP"][0]
-                st["win" if ls > os_ else "loss" if ls < os_ else "draw"] += 1
+                res_ = "win" if ls > os_ else "loss" if ls < os_ else "draw"
+                st[res_] += 1
+                if mu_chars:   # the learner's record per character it played
+                    side_ = [nm for _, nm in v.envs[r["env"]]["players"]].index("LEARN")
+                    bc_ = st.setdefault("by_char", {}).setdefault(r["chars"][side_], dict(win=0, loss=0, draw=0))
+                    bc_[res_] += 1
             for s in slots:
                 e, side = s["env"], s["side"]
                 if e in v.last_resets:   # this frame starts a new match: close the old one's returns
@@ -457,6 +476,7 @@ def main():
                        vr={i: dict(learn=round(float(x) / n * 3600, 4), opp=round(float(y) / n * 3600, 4))
                            for i, x, y in zip(vr_ids, dstats["vr_learn"], dstats["vr_opp"])},
                        games=dict(win=dstats["win"], loss=dstats["loss"], draw=dstats["draw"]),
+                       games_by_char=dstats.get("by_char"),
                        return_mean=raw_return_mean, **bstats,
                        guards=guard_stats or None, vr_scale=[round(float(x), 4) for x in vr_scale])
         print(json.dumps(rec), flush=True)

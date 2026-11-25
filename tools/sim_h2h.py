@@ -32,6 +32,13 @@ MELEE_TO_EXT = {"CPTFALCON": 0, "DK": 1, "FOX": 2, "GAMEANDWATCH": 3, "KIRBY": 4
 
 def make_ditto(src, char, out):
     """A copy of 1v1 template `src` with both players set to `char` (costumes 0 and 1)."""
+    make_matchup(src, char, char, out)
+
+
+def make_matchup(src, char_a, char_b, out):
+    """A copy of 1v1 template `src` with its first player (lower port) set to `char_a` and its second to
+    `char_b` (costumes 0 and 1, so a ditto's players differ)."""
+    chars = (char_a, char_b)
     d = bytearray(Path(src).read_bytes())
     i = d.find(b"raw[$U#l") + 12
     gs = i + 1 + d[i + 1]               # Game Start follows the Event Payloads event
@@ -41,7 +48,9 @@ def make_ditto(src, char, out):
     for slot in range(4):
         b = gs + 1 + 0x64 + 0x24 * slot
         if d[b + 1] != 3:
-            d[b] = MELEE_TO_EXT[char]
+            if k >= 2:
+                raise ValueError(f"{src}: not a 1v1 template")
+            d[b] = MELEE_TO_EXT[chars[k]]
             d[b + 3] = k
             k += 1
     if k != 2:
