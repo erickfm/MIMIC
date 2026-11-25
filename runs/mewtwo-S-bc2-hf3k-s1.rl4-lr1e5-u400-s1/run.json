@@ -13,7 +13,7 @@
  "commit": "25c378b-dirty",
  "host": "aurora",
  "started": "2026-11-22T02:49:50+00:00",
- "status": "failed",
+ "status": "done",
  "recipe_resolved": {
   "tag": "rl4",
   "stage": "rl",
@@ -67,10 +67,19 @@
   "--ppo-amp",
   "--compile-learner"
  ],
- "finished": "2026-11-22T04:03:34+00:00",
+ "finished": "2026-11-24T04:07:43+00:00",
  "wall_min": 73.7,
  "stopped": {
   "by": "owner",
   "note": "queue 6b stopped after Zelda on request; resumable with runs/resume_rl.py from rl_u0075.pt (metrics run to u79)"
- }
+ },
+ "resumed": [
+  {
+   "at": "2026-11-23T23:56:19+00:00",
+   "from_ckpt": "runs/mewtwo-S-bc2-hf3k-s1.rl4-lr1e5-u400-s1/rl/rl_u0075.pt",
+   "reason": "stopped by owner 2026-11-21 8:03 PM at u79; resumed in queue 7"
+  }
+ ],
+ "policy_from": "runs/mewtwo-S-bc2-hf3k-s1.rl4-lr1e5-u400-s1/rl/rl_u0400.pt",
+ "resumed_wall_min": 251.4
 }

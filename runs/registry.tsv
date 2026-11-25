@@ -67,6 +67,7 @@ fox-XS-bc1-s1	bc	bc-XS-v1		1	done	2026-10-27 11:41 PM	77.5	aurora	b25c988		vs fo
 fox-XS-bc1-s1.rl2-s1	rl	rl-v2	fox-XS-bc1-s1	1	done	2026-10-28 04:37 AM	78.2	aurora	b25c988-dirty		vs fox-S-bc1-s1: 72-120 (37.5%); vs fox-S-bc1-s1: 80-112 (41.7%); vs fox-S-bc1-s1: 65-127 (33.9%); vs fox-XS-bc1-s1: 143-49 (74.5%)
 gameandwatch-S-bc2-hf3k-s1	bc	bc-S-v2		1	done	2026-11-07 08:39 AM	7.7	aurora	9c1a8fb-dirty		
 gameandwatch-S-bc2-hf3k-s1.rl2-s1	rl	rl-v2	gameandwatch-S-bc2-hf3k-s1	1	done	2026-11-07 08:46 AM	104.0	aurora	c51a8f1-dirty		vs gameandwatch-S-bc2-hf3k-s1: 142-49 (74.4%)
+gameandwatch-S-bc2-hf3k-s1.rl4-lr1e5-u400-s1	rl	rl-v4	gameandwatch-S-bc2-hf3k-s1	1	done	2026-11-23 10:19 AM	312.5	aurora	6259c69		vs gameandwatch-S-bc2-hf3k-s1.rl2-s1: 129-63 (67.2%); vs gameandwatch-S-bc2-hf3k-s1.rl4-s1: 132-60 (68.8%); vs gameandwatch-S-bc2-hf3k-s1: 165-27 (85.9%)
 gameandwatch-S-bc2-hf3k-s1.rl4-s1	rl	rl-v4	gameandwatch-S-bc2-hf3k-s1	1	done	2026-11-18 10:16 PM	173.4	aurora	6f4e80d-dirty		vs gameandwatch-S-bc2-hf3k-s1.rl2-s1: 86-106 (44.8%); vs gameandwatch-S-bc2-hf3k-s1: 129-63 (67.2%)
 gameandwatch-S-bc2-hf3k-s1.rl4-u400-s1	rl	rl-v4	gameandwatch-S-bc2-hf3k-s1	1	done	2026-11-19 06:59 PM	169.7	aurora	25c378b-dirty		vs gameandwatch-S-bc2-hf3k-s1.rl2-s1: 84-108 (43.8%); vs gameandwatch-S-bc2-hf3k-s1: 137-55 (71.4%)
 ganondorf-S-bc2-hf3k-s1	bc	bc-S-v2		1	done	2026-11-07 02:38 AM	10.1	aurora	69d579d-dirty		
@@ -86,7 +87,7 @@ marth-S-bc2-hf21k-s1.rl2-s1	rl	rl-v2	marth-S-bc2-hf21k-s1	1	done	2026-11-06 03:1
 marth-S-bc2-hf21k-s1.rl4-s1	rl	rl-v4	marth-S-bc2-hf21k-s1	1	done	2026-11-16 09:42 PM	185.4	434d0c188518	d3704b0-dirty		vs marth-S-bc2-hf21k-s1: 181-11 (94.3%)
 mewtwo-S-bc2-hf3k-s1	bc	bc-S-v2		1	done	2026-11-07 06:34 PM	7.5	aurora	f35c289-dirty		
 mewtwo-S-bc2-hf3k-s1.rl2-s1	rl	rl-v2	mewtwo-S-bc2-hf3k-s1	1	done	2026-11-07 06:42 PM	103.5	aurora	9c5aab7-dirty		vs mewtwo-S-bc2-hf3k-s1: 120-72 (62.5%)
-mewtwo-S-bc2-hf3k-s1.rl4-lr1e5-u400-s1	rl	rl-v4	mewtwo-S-bc2-hf3k-s1	1	failed	2026-11-21 06:49 PM	73.7	aurora	25c378b-dirty		
+mewtwo-S-bc2-hf3k-s1.rl4-lr1e5-u400-s1	rl	rl-v4	mewtwo-S-bc2-hf3k-s1	1	done	2026-11-21 06:49 PM	73.7	aurora	25c378b-dirty		vs mewtwo-S-bc2-hf3k-s1.rl2-s1: 103-89 (53.6%); vs mewtwo-S-bc2-hf3k-s1.rl4-s1: 140-52 (72.9%); vs mewtwo-S-bc2-hf3k-s1: 128-64 (66.7%)
 mewtwo-S-bc2-hf3k-s1.rl4-s1	rl	rl-v4	mewtwo-S-bc2-hf3k-s1	1	done	2026-11-20 03:58 AM	156.9	aurora	25c378b-dirty		vs mewtwo-S-bc2-hf3k-s1: 99-93 (51.6%)
 ness-S-bc2-hf3k-s1	bc	bc-S-v2		1	done	2026-11-07 02:32 PM	8.0	aurora	8c6d328-dirty		
 ness-S-bc2-hf3k-s1.rl2-s1	rl	rl-v2	ness-S-bc2-hf3k-s1	1	done	2026-11-07 02:40 PM	103.5	aurora	075c8f0-dirty		vs ness-S-bc2-hf3k-s1: 147-45 (76.6%)
@@ -113,6 +114,7 @@ sheik-S-bc2-hf17k-s1.rl4-s1	rl	rl-v4	sheik-S-bc2-hf17k-s1	1	done	2026-11-16 10:1
 stuckey-falco-S-ft1	player-ft		falco-S-bc2-hf28k-s1	1	done	2026-11-08 05:08 AM	5.2		e5d075b		
 ylink-S-bc2-hf3k-s1	bc	bc-S-v2		1	done	2026-11-07 04:34 PM	7.4	aurora	075c8f0-dirty		
 ylink-S-bc2-hf3k-s1.rl2-s1	rl	rl-v2	ylink-S-bc2-hf3k-s1	1	done	2026-11-07 04:41 PM	104.1	aurora	f35c289-dirty		vs ylink-S-bc2-hf3k-s1: 153-39 (79.7%)
+ylink-S-bc2-hf3k-s1.rl4-lr1e5-u400-s1	rl	rl-v4	ylink-S-bc2-hf3k-s1	1	done	2026-11-23 08:37 PM	312.5	aurora	6259c69-dirty		vs ylink-S-bc2-hf3k-s1.rl2-s1: 138-54 (71.9%); vs ylink-S-bc2-hf3k-s1.rl4-s1: 128-64 (66.7%); vs ylink-S-bc2-hf3k-s1: 169-23 (88.0%)
 ylink-S-bc2-hf3k-s1.rl4-s1	rl	rl-v4	ylink-S-bc2-hf3k-s1	1	done	2026-11-19 01:22 AM	160.4	aurora	6f4e80d-dirty		vs ylink-S-bc2-hf3k-s1: 151-41 (78.6%)
 yoshi-S-bc2-hf3k-s1	bc	bc-S-v2		1	done	2026-11-07 12:37 AM	10.1	aurora	79b160e-dirty		
 yoshi-S-bc2-hf3k-s1.rl2-s1	rl	rl-v2	yoshi-S-bc2-hf3k-s1	1	done	2026-11-07 12:47 AM	104.0	aurora	69d579d-dirty		vs yoshi-S-bc2-hf3k-s1: 159-33 (82.8%)
