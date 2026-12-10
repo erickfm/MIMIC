@@ -1,0 +1,22 @@
+{
+ "a": "all-M-bcall1-s1.rl4-lr1e5-u400-s1",
+ "b": "mario-S-bc2-hf3k-s1.rl4-s1",
+ "char": "MARIO",
+ "games": 192,
+ "seed": 41,
+ "precision": "bf16",
+ "templates": "replays_doc_rt",
+ "a_wins": 161,
+ "b_wins": 31,
+ "draws": 0,
+ "a_win_rate": 0.8385,
+ "wilson95": [
+  0.7799,
+  0.8839
+ ],
+ "p_two_sided": 2.236297024716025e-22,
+ "stock_margin_a": 1.411,
+ "seconds": 400,
+ "commit": "d41a480-dirty",
+ "finished": "2026-11-26T23:37:05+00:00"
+}

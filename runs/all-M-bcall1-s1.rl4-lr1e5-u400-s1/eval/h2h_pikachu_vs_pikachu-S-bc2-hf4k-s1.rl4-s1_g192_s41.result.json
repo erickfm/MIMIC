@@ -1,0 +1,22 @@
+{
+ "a": "all-M-bcall1-s1.rl4-lr1e5-u400-s1",
+ "b": "pikachu-S-bc2-hf4k-s1.rl4-s1",
+ "char": "PIKACHU",
+ "games": 192,
+ "seed": 41,
+ "precision": "bf16",
+ "templates": "replays_doc_rt",
+ "a_wins": 148,
+ "b_wins": 44,
+ "draws": 0,
+ "a_win_rate": 0.7708,
+ "wilson95": [
+  0.7064,
+  0.8246
+ ],
+ "p_two_sided": 2.350366890687295e-14,
+ "stock_margin_a": 1.125,
+ "seconds": 407,
+ "commit": "d41a480-dirty",
+ "finished": "2026-11-27T00:18:53+00:00"
+}

@@ -1,0 +1,22 @@
+{
+ "a": "all-M-bcall1-s1",
+ "b": "link-S-bc2-hf3k-s1.rl4-lr1e5-u400-s1",
+ "char": "LINK",
+ "games": 192,
+ "seed": 41,
+ "precision": "bf16",
+ "templates": "replays_doc_rt",
+ "a_wins": 17,
+ "b_wins": 175,
+ "draws": 0,
+ "a_win_rate": 0.0885,
+ "wilson95": [
+  0.056,
+  0.1372
+ ],
+ "p_two_sided": 3.1281607788084443e-34,
+ "stock_margin_a": -1.74,
+ "seconds": 488,
+ "commit": "d41a480-dirty",
+ "finished": "2026-11-27T02:32:46+00:00"
+}

@@ -1,0 +1,22 @@
+{
+ "a": "all-M-bcall1-s1.rl4-lr1e5-u400-s1",
+ "b": "sheik-S-bc2-hf17k-s1.rl4-s1",
+ "char": "SHEIK",
+ "games": 192,
+ "seed": 41,
+ "precision": "bf16",
+ "templates": "replays_doc_rt",
+ "a_wins": 148,
+ "b_wins": 44,
+ "draws": 0,
+ "a_win_rate": 0.7708,
+ "wilson95": [
+  0.7064,
+  0.8246
+ ],
+ "p_two_sided": 2.350366890687295e-14,
+ "stock_margin_a": 1.0,
+ "seconds": 462,
+ "commit": "d41a480-dirty",
+ "finished": "2026-11-27T00:42:45+00:00"
+}

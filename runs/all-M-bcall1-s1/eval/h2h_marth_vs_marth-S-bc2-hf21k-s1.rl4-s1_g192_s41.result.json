@@ -1,0 +1,22 @@
+{
+ "a": "all-M-bcall1-s1",
+ "b": "marth-S-bc2-hf21k-s1.rl4-s1",
+ "char": "MARTH",
+ "games": 192,
+ "seed": 41,
+ "precision": "bf16",
+ "templates": "replays_doc_rt",
+ "a_wins": 18,
+ "b_wins": 174,
+ "draws": 0,
+ "a_win_rate": 0.0938,
+ "wilson95": [
+  0.0601,
+  0.1433
+ ],
+ "p_two_sided": 3.0623072794326255e-33,
+ "stock_margin_a": -2.13,
+ "seconds": 417,
+ "commit": "d41a480-dirty",
+ "finished": "2026-11-27T02:56:58+00:00"
+}

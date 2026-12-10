@@ -1,0 +1,22 @@
+{
+ "a": "all-M-bcall1-s1.rl4-lr1e5-u400-s1",
+ "b": "samus-S-bc2-hf9k-s1.rl4-s1",
+ "char": "SAMUS",
+ "games": 192,
+ "seed": 41,
+ "precision": "bf16",
+ "templates": "replays_doc_rt",
+ "a_wins": 156,
+ "b_wins": 36,
+ "draws": 0,
+ "a_win_rate": 0.8125,
+ "wilson95": [
+  0.7514,
+  0.8614
+ ],
+ "p_two_sided": 5.265339191747883e-19,
+ "stock_margin_a": 1.146,
+ "seconds": 547,
+ "commit": "d41a480-dirty",
+ "finished": "2026-11-27T00:35:02+00:00"
+}

@@ -1,0 +1,22 @@
+{
+ "a": "all-M-bcall1-s1.rl4-lr1e5-u400-s1",
+ "b": "ganondorf-S-bc2-hf3k-s1.rl4-s1",
+ "char": "GANONDORF",
+ "games": 192,
+ "seed": 41,
+ "precision": "bf16",
+ "templates": "replays_doc_rt",
+ "a_wins": 179,
+ "b_wins": 13,
+ "draws": 0,
+ "a_win_rate": 0.9323,
+ "wilson95": [
+  0.8876,
+  0.96
+ ],
+ "p_two_sided": 1.753312445706338e-38,
+ "stock_margin_a": 1.776,
+ "seconds": 403,
+ "commit": "d41a480-dirty",
+ "finished": "2026-11-26T23:06:25+00:00"
+}

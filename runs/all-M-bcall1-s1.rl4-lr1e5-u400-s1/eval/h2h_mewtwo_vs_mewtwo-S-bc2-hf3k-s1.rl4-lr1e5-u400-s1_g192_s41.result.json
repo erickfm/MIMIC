@@ -1,0 +1,22 @@
+{
+ "a": "all-M-bcall1-s1.rl4-lr1e5-u400-s1",
+ "b": "mewtwo-S-bc2-hf3k-s1.rl4-lr1e5-u400-s1",
+ "char": "MEWTWO",
+ "games": 192,
+ "seed": 41,
+ "precision": "bf16",
+ "templates": "replays_doc_rt",
+ "a_wins": 72,
+ "b_wins": 120,
+ "draws": 0,
+ "a_win_rate": 0.375,
+ "wilson95": [
+  0.3096,
+  0.4453
+ ],
+ "p_two_sided": 0.0006550303498023515,
+ "stock_margin_a": -0.495,
+ "seconds": 586,
+ "commit": "d41a480-dirty",
+ "finished": "2026-11-26T23:53:31+00:00"
+}

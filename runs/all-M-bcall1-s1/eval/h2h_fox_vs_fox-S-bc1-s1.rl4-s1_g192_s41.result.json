@@ -1,0 +1,22 @@
+{
+ "a": "all-M-bcall1-s1",
+ "b": "fox-S-bc1-s1.rl4-s1",
+ "char": "FOX",
+ "games": 192,
+ "seed": 41,
+ "precision": "bf16",
+ "templates": "replays_doc_rt",
+ "a_wins": 19,
+ "b_wins": 173,
+ "draws": 0,
+ "a_win_rate": 0.099,
+ "wilson95": [
+  0.0643,
+  0.1494
+ ],
+ "p_two_sided": 2.824185828311736e-32,
+ "stock_margin_a": -1.818,
+ "seconds": 413,
+ "commit": "d41a480-dirty",
+ "finished": "2026-11-27T01:59:24+00:00"
+}

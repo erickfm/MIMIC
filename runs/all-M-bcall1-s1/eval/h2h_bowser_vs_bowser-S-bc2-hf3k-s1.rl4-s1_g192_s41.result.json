@@ -1,0 +1,22 @@
+{
+ "a": "all-M-bcall1-s1",
+ "b": "bowser-S-bc2-hf3k-s1.rl4-s1",
+ "char": "BOWSER",
+ "games": 192,
+ "seed": 41,
+ "precision": "bf16",
+ "templates": "replays_doc_rt",
+ "a_wins": 21,
+ "b_wins": 171,
+ "draws": 0,
+ "a_win_rate": 0.1094,
+ "wilson95": [
+  0.0727,
+  0.1614
+ ],
+ "p_two_sided": 2.02995621176414e-30,
+ "stock_margin_a": -1.63,
+ "seconds": 530,
+ "commit": "d41a480-dirty",
+ "finished": "2026-11-27T01:22:38+00:00"
+}

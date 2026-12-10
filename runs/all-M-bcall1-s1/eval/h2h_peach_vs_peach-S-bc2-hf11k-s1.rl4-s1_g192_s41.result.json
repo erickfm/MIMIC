@@ -1,0 +1,22 @@
+{
+ "a": "all-M-bcall1-s1",
+ "b": "peach-S-bc2-hf11k-s1.rl4-s1",
+ "char": "PEACH",
+ "games": 192,
+ "seed": 41,
+ "precision": "bf16",
+ "templates": "replays_doc_rt",
+ "a_wins": 10,
+ "b_wins": 182,
+ "draws": 0,
+ "a_win_rate": 0.0521,
+ "wilson95": [
+  0.0285,
+  0.0932
+ ],
+ "p_two_sided": 4.98041622273063e-42,
+ "stock_margin_a": -2.208,
+ "seconds": 497,
+ "commit": "d41a480-dirty",
+ "finished": "2026-11-27T03:26:06+00:00"
+}

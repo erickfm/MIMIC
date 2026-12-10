@@ -1,0 +1,22 @@
+{
+ "a": "all-M-bcall1-s1.rl4-lr1e5-u400-s1",
+ "b": "falco-S-bc2-hf28k-s1.rl4-s1",
+ "char": "FALCO",
+ "games": 192,
+ "seed": 41,
+ "precision": "bf16",
+ "templates": "replays_doc_rt",
+ "a_wins": 141,
+ "b_wins": 51,
+ "draws": 0,
+ "a_win_rate": 0.7344,
+ "wilson95": [
+  0.6677,
+  0.7918
+ ],
+ "p_two_sided": 5.947693119558102e-11,
+ "stock_margin_a": 0.823,
+ "seconds": 346,
+ "commit": "d41a480-dirty",
+ "finished": "2026-11-26T22:45:59+00:00"
+}

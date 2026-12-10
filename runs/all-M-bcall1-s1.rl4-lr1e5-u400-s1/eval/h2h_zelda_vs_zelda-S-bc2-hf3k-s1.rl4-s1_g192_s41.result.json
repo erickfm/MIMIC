@@ -1,0 +1,22 @@
+{
+ "a": "all-M-bcall1-s1.rl4-lr1e5-u400-s1",
+ "b": "zelda-S-bc2-hf3k-s1.rl4-s1",
+ "char": "ZELDA",
+ "games": 192,
+ "seed": 41,
+ "precision": "bf16",
+ "templates": "replays_doc_rt",
+ "a_wins": 183,
+ "b_wins": 9,
+ "draws": 0,
+ "a_win_rate": 0.9531,
+ "wilson95": [
+  0.9133,
+  0.9751
+ ],
+ "p_two_sided": 2.705254279130327e-43,
+ "stock_margin_a": 2.12,
+ "seconds": 439,
+ "commit": "d41a480-dirty",
+ "finished": "2026-11-27T01:05:58+00:00"
+}

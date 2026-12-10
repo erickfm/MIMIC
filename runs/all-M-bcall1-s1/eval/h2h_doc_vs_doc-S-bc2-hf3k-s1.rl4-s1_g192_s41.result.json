@@ -1,0 +1,22 @@
+{
+ "a": "all-M-bcall1-s1",
+ "b": "doc-S-bc2-hf3k-s1.rl4-s1",
+ "char": "DOC",
+ "games": 192,
+ "seed": 41,
+ "precision": "bf16",
+ "templates": "replays_doc_rt",
+ "a_wins": 34,
+ "b_wins": 158,
+ "draws": 0,
+ "a_win_rate": 0.1771,
+ "wilson95": [
+  0.1296,
+  0.2373
+ ],
+ "p_two_sided": 2.6228310919022504e-20,
+ "stock_margin_a": -1.255,
+ "seconds": 536,
+ "commit": "d41a480-dirty",
+ "finished": "2026-11-27T01:46:20+00:00"
+}

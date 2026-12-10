@@ -108,3 +108,11 @@ zelda-hf:
   note: Built locally (no zelda/ on erickfm/mimic-shards-v2) from the 18 master-* ranked ZELDA archives with slp_to_shards.py --character 19 --val-frac 0.1 --seed 42 (840 train / 94 val games, 10M train frames).
   manifest_sha1: 81f2b1cdc809faad7067b3587102182856333a94
   paths: [data/zelda_hf/zelda]
+allchar:
+  note: >-
+    All-character master-rank v2 shards (tools/build_allchar_shards.py): 23 characters (no Ice Climbers),
+    246,880 train / 27,460 val games, 2,480M train frames;
+    every character normalized with Fox's mimic_norm.json, stripped to training fields, compact dtypes.
+    Zelda built from raw (tools/build_allchar_zelda.sh, master-rank filtered: 311 games).
+  manifest_sha1: 370ec0d87fd0c1a8ae44affb7ef353e7f4d806e0
+  paths: [data/allchar]

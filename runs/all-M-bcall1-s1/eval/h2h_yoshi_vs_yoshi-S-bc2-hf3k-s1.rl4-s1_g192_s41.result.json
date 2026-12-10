@@ -1,0 +1,22 @@
+{
+ "a": "all-M-bcall1-s1",
+ "b": "yoshi-S-bc2-hf3k-s1.rl4-s1",
+ "char": "YOSHI",
+ "games": 192,
+ "seed": 41,
+ "precision": "bf16",
+ "templates": "replays_doc_rt",
+ "a_wins": 30,
+ "b_wins": 162,
+ "draws": 0,
+ "a_win_rate": 0.1562,
+ "wilson95": [
+  0.1117,
+  0.2143
+ ],
+ "p_two_sided": 4.2415858616532196e-23,
+ "stock_margin_a": -1.323,
+ "seconds": 533,
+ "commit": "d41a480-dirty",
+ "finished": "2026-11-27T04:15:53+00:00"
+}

@@ -1,0 +1,22 @@
+{
+ "a": "all-M-bcall1-s1.rl4-lr1e5-u400-s1",
+ "b": "ylink-S-bc2-hf3k-s1.rl4-lr1e5-u400-s1",
+ "char": "YLINK",
+ "games": 192,
+ "seed": 41,
+ "precision": "bf16",
+ "templates": "replays_doc_rt",
+ "a_wins": 140,
+ "b_wins": 52,
+ "draws": 0,
+ "a_win_rate": 0.7292,
+ "wilson95": [
+  0.6623,
+  0.7871
+ ],
+ "p_two_sided": 1.6364554313405017e-10,
+ "stock_margin_a": 0.734,
+ "seconds": 485,
+ "commit": "d41a480-dirty",
+ "finished": "2026-11-27T00:50:51+00:00"
+}
