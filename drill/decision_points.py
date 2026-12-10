@@ -28,7 +28,7 @@ into crouch, platform-drop aerials, shield-drop, and techs (input during hitstun
 rest are presses that happen to coincide with a natural end (an L-cancel press on landing).
 `--misses` lists them for one game.
 
-  python3 tools/coach/decision_points.py GAME.slp --port 0 [--from F --to F] [--misses]
+  python3 drill/decision_points.py GAME.slp --port 0 [--from F --to F] [--misses]
 """
 import argparse, collections, json, sys
 

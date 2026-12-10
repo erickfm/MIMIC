@@ -84,14 +84,14 @@ moment themselves against the bot, live, from the exact game state.
 ## 3. After the queue finishes (GPU free)
 
 - Switch the coach to S RL policies for every character (owner, 2026-11-06: S with RL throughout,
-  the same models live play uses; Fox: SF7u100 `fox-S-bc1-s1.rl1-s0`), retrain the value models on those policies (`tools/coach/value.py`), and re-validate
-  them (`tools/coach/value_check.py`) before the app uses them. Train value models for the other
+  the same models live play uses; Fox: SF7u100 `fox-S-bc1-s1.rl1-s0`), retrain the value models on those policies (`drill/value.py`), and re-validate
+  them (`drill/value_check.py`) before the app uses them. Train value models for the other
   characters too.
 - Upload the value models to Hugging Face so a fresh machine gets them, and make the coach download
   them (as it does policies). Confirm before pushing anything to HF.
 
 **Done Sun 11/8 5:08 AM** (`after_queue.py`, 2:30–5:08 AM): all 23 characters now use their S RL policy
-(`tools/coach/policies.json`) with a value model retrained on it; coach server restarted on it at 5:10 AM.
+(`drill/policies.json`) with a value model retrained on it; coach server restarted on it at 5:10 AM.
 value_check (8 tries per spot, ~/Slippi held-out games; few spots for characters the owner rarely faces):
 within-spot r (Q vs the try's real 5-s outcome, the number the coach's ranking relies on) is 0.33–0.51 for
 most characters (old BC-based Falco 0.39, Fox 0.38), lower for Puff 0.23, Mewtwo 0.22, Yoshi 0.29,
@@ -105,18 +105,18 @@ Zelda 0.32 (4 spots), and Fox 0.08 (21 spots). Re-checked with 4 spots per held-
    "falco-20260719-master-c9-s99 (HF falco, July)"`, then `tools/run.py h2h falco-S-bc2-hf28k-s1.rl2-s1
    falco-M-master-jul` (192 games, seed 41, bf16). **Done Sun 11/8 2:30 AM: Falco S RL won 158–34 (82.3%,
    95% CI 76–87%), stock margin +1.27** vs the July Falco (M, BC only, the coach's Falco until now). Sim only.
-1. `python3 tools/coach/after_queue.py` (RL policies + value models, item 3 above).
+1. `python3 drill/after_queue.py` (RL policies + value models, item 3 above).
 2. Stuckey's Falco model (backlog 4): shards are built (`data/stuckey/falco_train`: 365 games + 40
    for picking the checkpoint; `data/stuckey/falco_test`: 46 games no choice is made on). Then
-   `python3 tools/coach/player_model.py finetune --parent falco-S-bc2-hf28k-s1 --data data/stuckey/falco_train
+   `python3 drill/player_model.py finetune --parent falco-S-bc2-hf28k-s1 --data data/stuckey/falco_train
    --name stuckey-falco-S-ft1 --steps 2000` and `player_model.py eval --data data/stuckey/falco_test
    --policies <S BC> <S RL> runs/stuckey-falco-S-ft1/policy` (S, like everything else in the coach). Both paths were smoke-tested on the CPU.
    **Done Sun 11/8 5:13 AM** (fine-tune 5 min). On the 46 held-out games: Stuckey's model loss 0.603, main-stick
    F1 61.1%, buttons 93.3%; generic Falco S BC 0.744 / 58.6% / 91.5%; S RL 0.778 / 58.1% / 90.6%. Clearly better,
-   so the coach uses it for the opponent when it's STUC#911 on Falco (`tools/coach/player_models.json`;
+   so the coach uses it for the opponent when it's STUC#911 on Falco (`drill/player_models.json`;
    `serve.opp_policy`; the branch view says so). The owner's ~/Slippi has 437 games vs STUC#911's Falco; the
    training games are among them, so tries on those games use a model that saw them.
-3. `python3 tools/coach/upload_coach.py` lists what would go to `erickfm/MIMIC/coach/` (each character's
+3. `python3 drill/upload_coach.py` lists what would go to `erickfm/MIMIC/coach/` (each character's
    policy + value model, only pairs that belong together); **ask the owner**, then `--push`. The coach
    fetches the value models at start and a policy the first time it needs it (tested: a value model is
    used only with the policy it was trained on, matched by content). **Pushed Sun 11/8 11:29 AM** (owner OK):

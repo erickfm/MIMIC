@@ -2,7 +2,7 @@
 // keeps them in this browser (IndexedDB) so the ISO is asked for once. Nothing is uploaded.
 
 const NEEDED = /^(Pl|Gr|Ef|It|If|Lb)[^/]*\.(dat|usd)$/i;
-const DB = "coach-game-files", STORE = "files", VERSION = 1;
+const DB = "coach-game-files", STORE = "files", VERSION = 1;   // (the old name: browsers that picked an ISO keep it)
 
 function u32(view, off) { return view.getUint32(off, false); }
 
@@ -16,9 +16,9 @@ export async function readIso(file) {
   const id = String.fromCharCode(...new Uint8Array(head.buffer, 0, 6));
   const rev = head.getUint8(7);
   if (id !== "GALE01") throw new Error(id.startsWith("GAL")
-    ? "This is a Melee disc, but not the NTSC (US) version. The coach needs NTSC 1.02."
+    ? "This is a Melee disc, but not the NTSC (US) version. Drill needs NTSC 1.02."
     : "This file isn't a Melee disc image (ISO).");
-  if (rev !== 2) throw new Error(`This is NTSC Melee version 1.0${rev}. The coach needs version 1.02.`);
+  if (rev !== 2) throw new Error(`This is NTSC Melee version 1.0${rev}. Drill needs version 1.02.`);
   const dolOff = u32(head, 0x420), fstOff = u32(head, 0x424), fstSize = u32(head, 0x428);
   const fst = await readBytes(file, fstOff, fstSize);
   const n = u32(fst, 8), strBase = 12 * n;

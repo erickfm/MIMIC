@@ -2,7 +2,7 @@
 """At a human's decision points, do the model's choices lead to better outcomes than the human's?
 
 The sim replays a real game (current Slippi, exact) to a decision point D: the first frame of a
-can-act window that the human ended by committing to a move (tools/coach/decision_points.py).
+can-act window that the human ended by committing to a move (drill/decision_points.py).
 From the same state, arms differ only in who plays the human's side for the decision stretch
 (D to the human's commit + --tail frames, at most --max-stretch): `you` (the recorded inputs)
 and each --arm NAME=POLICY_DIR[@CTX] (a policy, optionally with only the last CTX frames of
@@ -10,7 +10,7 @@ context). After the stretch the --cont policy (default: the char's BC policy) pl
 side in every arm, and the opponent's policy plays the opponent from D in every arm. Outcome over --horizon frames from D:
 damage dealt and taken (sums of percent increases, so deaths don't reset it) and stocks.
 
-  python3 tools/coach/outcome_test.py --replays ~/Slippi --code WAVE --char FALCO --n 160 \
+  python3 drill/outcome_test.py --replays ~/Slippi --code WAVE --char FALCO --n 160 \
       --samples 4 --out data/coach_rank/outcome_falco.json --arm model=hf_eval/falco --arm short=hf_eval/falco@30
 """
 import argparse, json, os, random, struct, sys
@@ -19,8 +19,8 @@ from pathlib import Path
 
 import numpy as np
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT)); sys.path.insert(0, str(ROOT / "tools")); sys.path.insert(0, str(ROOT / "tools" / "coach"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT)); sys.path.insert(0, str(ROOT / "tools")); sys.path.insert(0, str(ROOT / "drill"))
 from copy_test import POLICY, candidates, prev_from_controller   # noqa: E402
 
 

@@ -1,4 +1,10 @@
-# Coach: how it is delivered (decision, 2026-11-04)
+# Drill: how it is delivered (decision, 2026-11-04)
+
+Drill was called "the coach" until 2026-11-28 and lived in `tools/coach/`; it is now the top-level
+`drill/` (the Electron shell is `drill/desktop/`). Names kept on purpose so existing installs keep
+working: the Hugging Face folder `erickfm/MIMIC/coach/` (models), the data folder
+`~/.cache/mimic-coach` and its `COACH_HOME` setting (`DRILL_HOME` is accepted too), and the
+browser's IndexedDB store `coach-game-files` (an ISO picked in the browser).
 
 ## Decision
 
@@ -9,8 +15,8 @@ A web app: the player's browser draws everything; a server runs the game simulat
   Lab) in an iframe. It draws with the game's own models, read from the player's own disc, and
   already overlays "ghost" replays frame for frame. The player picks their ISO once; the page
   reads the files it needs from it locally. The ISO never leaves their machine.
-- **Server:** `tools/coach/serve.py` (Python, standard library HTTP). It holds the models on the
-  GPU and runs the native sim to branch from real games (`tools/coach/branch.py`). It receives
+- **Server:** `drill/serve.py` (Python, standard library HTTP). It holds the models on the
+  GPU and runs the native sim to branch from real games (`drill/branch.py`). It receives
   only the one .slp being analysed and returns branch .slp files and numbers.
 - **Now:** the server runs on this machine and the app opens at `http://localhost:8765`.
   **Later:** the same server on a hosted GPU box makes it a website with nothing to install. That
@@ -49,7 +55,7 @@ A web app: the player's browser draws everything; a server runs the game simulat
   real models; its embed page takes `load`, `seek`, `play`, `pause`, `range` and `ghosts`
   messages (`src/embed.tsx`). Nothing existing does model-based branching on replays; Slippi
   Lab's Training Mode savestate export is the closest (it hands control to the player in Dolphin).
-- **Opponent realism** (`tools/coach/realism_check.py`, 2026-11-05, CPU, k=16): at 60 random real
+- **Opponent realism** (`drill/realism_check.py`, 2026-11-05, CPU, k=16): at 60 random real
   decisions per player, the player's real inputs are forced over the decision's stretch and the
   opponent is the master model. A control (both sides' real inputs forced) reproduced the real stretch
   exactly in 120/120 decisions and scores the real outcome through the same sim + V pipeline. If the
@@ -117,7 +123,7 @@ server avoids the question entirely.
 
 ## Status (2026-11-04, evening)
 
-Runs locally: `tools/coach/coach.sh` (starts `tools/coach/serve.py`, opens http://localhost:8765).
+Runs locally: `drill/drill.sh` (starts `drill/serve.py`, opens http://localhost:8765).
 Tested end to end in headless Chrome on the owner's replays (WAVE#666 Falco; STUC#911 Fox).
 
 | Feature | Where | Measured |
@@ -128,13 +134,14 @@ Tested end to end in headless Chrome on the owner's replays (WAVE#666 Falco; STU
 | "What would a master do?": 16 tries from the exact frame (the decision's stretch + 3 s, about 3.4 s; the review's background comparisons run only the stretch), grouped by the master's first move, most likely first, with the opponent's most common reaction; one choice at a time as a ghost of both players, on repeat at ¼ speed (speed button: 1×/½×/¼×); each try saved as .slp (metadata included; parses in slippi-js and peppi) | `branch.py`, `labels.py`, `serve.py` | ~2 s on the GPU (CPU: 450 s for 8 × 5 s, not usable) |
 | "Test this move ×32" (on a master option or on what you did): your side presses exactly that try's inputs (or yours) until 10 frames into its first move (as labelled), the master takes over, the opponent is sampled fresh in all 32; ranked by mean expected return (stretch + V), with the middle 80% of outcomes, the opponent's most common responses and their returns, and how often the move came out. "Best" only when the top move beats the next by more than 2 combined standard errors | `branch.py` (`force`), `serve.py` `_test` | ~4 s per move; forced inputs matched their source 2,400/2,400 frames; the move reproduces 27–32/32 in neutral spots, 7–22/32 under pressure |
 | "Try it yourself": play the moment live against the bot from the exact state. 1 s of the real game with a countdown, then your controller (Gamepad API, WebUSB GameCube adapter, keyboard) vs the opponent's bot on the CPU (its S RL model; else its default model, slower); the master's try as a blue ghost to follow; scored like the tries; saved as .slp | `live.py`, `/api/live/*`, `web/pad.js`, viewer live append | scripted attempt = the try on 1,912/1,912 frames, same score; S bot 6.8 ms/frame at full speed, input-to-stream p50 16 ms; M bot ~17 ms → ~75% speed. Falco S RL (2026-11-06, while the queue trained): 60.3 frames/s streamed, gap p99 17.3 ms, 1 late tick in 242, bot 7.0 ms p50. GameCube adapter path untested (no hardware here) |
+| "Practice this" (on a master option): the moment played live rep after rep. The first rep has the 1-s lead-in, later ones 1/3 s (20 frames); when a rep ends its result shows for 2 s while the next rep gets ready, then the next starts by itself (Space pauses, Enter skips the wait, Esc or Done stops at any point, also mid-rep). Each rep is checked for the master's first move (the label the tries are grouped by, `labels.describe` on the rep) and scored like the tries; the tally shows how many landed it and the reps' average vs what you did in the game and vs the master's tries, and calls a gap only from 3 reps on and only past 8 and twice the ± (vs the master: twice the combined ±). Speeds full, ¾, ½ (only those the bot keeps up with). Jobs (master tries, tests, review comparisons) pause while someone plays live | `web/app.js` `makeLive`, `live.py` (`lead`, rep label), `serve.py` (`/api/live` `lead`/`follow`, `Jobs.hold_for_live`, `--scripted-player` for tests) | 2026-11-28, CPU only (the GPU was busy with another project; other agents' sim runs kept the load at 15–50 on 32 cores). Next rep ready in 0.48–1.5 s (57 scripted reps), inside the 2-s pause. Scripted reps (your side presses a master try's inputs, through the page's pad conversion; fresh bot opponent) gave that try's first move in 50 of 57; the misses were moves that depend on the opponent (missed tech, walk vs wait). Full speed with jobs paused: 0–1 late ticks per rep, bot 7–13 ms p50; before the pause existed, a review's comparisons running beside it made 1–49 late ticks per rep and up to 230 ms late. Headless Chrome: Practice this → Start → rep 1 → 2-s result → rep 2 started by itself → Esc → tally → Esc back to the options. Not tested: a real controller or GameCube adapter in practice |
 | "Could you have avoided this spot?": the master from your 1–3 decisions in the 3 s before, every line scored at the same end point (realized + V), and how many tries were in the same spot | `serve.py` `_earlier` | 3–4 s |
 | Value model V (BC trunk features → MLP, 5-s outcome) | `value.py`, `value_check.py` | held-out R² 0.15 (Falco) / 0.17 (Fox); vs mean of 8 rollouts r = 0.56 / 0.72; cuts between-try spread 21→8; ranks which try did better r ≈ 0.38 |
 | Game review: eval graph, biggest swings, you vs the master at each (auto-run) | `/api/review` | review 4.3 s; master comparisons ~55 s per game in the background |
 | Lab: drag, flip, set percent; play out 6 ways; continue from any paused frame of a try | sim patch (place command), `/api/lab` | 2–5 s; continuing a try is sim-exact |
 | Pattern report: 40 recent games, decisions grouped by situation, master's choices at examples | `/api/patterns` | 150 s for 40 games / 8,068 decisions |
 
-The viewer (`web/viewer`, MIT) is built from melee-3d-viewer `3ec3322` plus `tools/coach/viewer.patch`: live append (the HUD and camera follow a growing replay), and a `speed` message (sets its `fps`) for slow motion, a `ghostAlpha` message (ghost opacity; the app uses 0.45, the viewer's default is 0.9), and a ghost labelled `@` gets no number badge. A try is sent as two one-player ghosts (`?only=<port>`): you in blue, the opponent in red, the timeline's colors.
+The viewer (`web/viewer`, MIT) is built from melee-3d-viewer `3ec3322` plus `drill/viewer.patch`: live append (the HUD and camera follow a growing replay), and a `speed` message (sets its `fps`) for slow motion, a `ghostAlpha` message (ghost opacity; the app uses 0.45, the viewer's default is 0.9), and a ghost labelled `@` gets no number badge. One fix is in the built bundle only, not yet in `viewer.patch`: `web/viewer/assets/embed.*.js` skips a missing frame where it lists the characters to preload (`for (const n of s.frames) if (n && n.players) ...`; it threw "reading 'players'" during live play, 2026-11-28). A try is sent as two one-player ghosts (`?only=<port>`): you in blue, the opponent in red, the timeline's colors.
 
 Limits, measured:
 - Without an NVIDIA GPU (server on the CPU, 32-core machine, training running alongside): a 2:10 game's review

@@ -2,7 +2,7 @@
 """After tools/allchar_queue.py: switch the coach to the RL policies and retrain its value models.
 
 A value model reads its policy's trunk, so each character's value model is retrained on the RL
-policy's features (and re-validated against sim rollouts, tools/coach/value_check.py) before the
+policy's features (and re-validated against sim rollouts, drill/value_check.py) before the
 coach uses that policy. Per character:
   1. the policy: the character's S RL run (owner, 2026-11-06: the coach uses S RL models throughout,
      the same ones live play uses): its rl-v4 run (200 updates, owner 2026-11-16), else its rl2 run, else
@@ -13,23 +13,23 @@ coach uses that policy. Per character:
      (the BC one is kept as value_<char>_bc.pt);
   4. value_check.py --n 40 on ~/Slippi (the sim is exact on current Slippi, not on the older ranked
      archives) -> data/coach_rank/vcheck_<char>_rl.json;
-  5. tools/coach/policies.json gets the character (the coach reads it at start).
+  5. drill/policies.json gets the character (the coach reads it at start).
 Needs the GPU to itself: run it only once the queue has finished.
 
-  python3 tools/coach/after_queue.py --dry-run     # what it would do
-  python3 tools/coach/after_queue.py               # all characters with an RL run
-  python3 tools/coach/after_queue.py --chars FALCO FOX
-  python3 tools/coach/after_queue.py --chars GAMEANDWATCH --policy GAMEANDWATCH=runs/<run>/policy
+  python3 drill/after_queue.py --dry-run     # what it would do
+  python3 drill/after_queue.py               # all characters with an RL run
+  python3 drill/after_queue.py --chars FALCO FOX
+  python3 drill/after_queue.py --chars GAMEANDWATCH --policy GAMEANDWATCH=runs/<run>/policy
 """
 import argparse, json, os, shutil, subprocess, sys, tarfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-for p in (ROOT, ROOT / "tools", ROOT / "tools" / "coach"):
+ROOT = Path(__file__).resolve().parents[1]
+for p in (ROOT, ROOT / "tools", ROOT / "drill"):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 DATA = ROOT / "data" / "coach_rank"
-POLICIES = ROOT / "tools" / "coach" / "policies.json"
+POLICIES = ROOT / "drill" / "policies.json"
 RANKED = "erickfm/melee-ranked-replays"
 LOCAL_ENOUGH = 600        # perspectives of the character in ~/Slippi to train on them alone
 FIXED = {"FOX": "runs/fox-S-bc1-s1.rl1-s0/policy"}   # SF7u100 (beat fox-master 109-83 in the sim): fallback
@@ -150,13 +150,13 @@ def main():
         replays = str(Path.home() / "Slippi") if n_local >= LOCAL_ENOUGH else str(ranked_replays(char))
         feats = DATA / f"vfeat_{char.lower()}_rl.npz"
         vpath = DATA / f"value_{char.lower()}.pt"
-        if sh(["python3", "tools/coach/value.py", "extract", "--char", char, "--replays", replays, "--out", str(feats),
+        if sh(["python3", "drill/value.py", "extract", "--char", char, "--replays", replays, "--out", str(feats),
                "--policy", pol, "--max-games", "1500", *dev], log):
             report[char] = "extract failed"
             continue
         if vpath.exists() and not (DATA / f"value_{char.lower()}_bc.pt").exists():
             shutil.copy(vpath, DATA / f"value_{char.lower()}_bc.pt")
-        if sh(["python3", "tools/coach/value.py", "train", "--data", str(feats), "--out", str(vpath), *dev], log):
+        if sh(["python3", "drill/value.py", "train", "--data", str(feats), "--out", str(vpath), *dev], log):
             report[char] = "train failed"
             continue
         # the coach uses the RL policy from here on (value_check reads POLICY through serve)
@@ -164,7 +164,7 @@ def main():
         POLICIES.write_text(json.dumps(done, indent=1) + "\n")
         # checked on ~/Slippi either way: the sim replays current Slippi exactly, not the older ranked
         # archives; a V trained on ranked replays has never seen any of these games
-        rc = sh(["python3", "tools/coach/value_check.py", "--char", char, "--value", str(vpath), "--n", "40",
+        rc = sh(["python3", "drill/value_check.py", "--char", char, "--value", str(vpath), "--n", "40",
                  "--out", str(DATA / f"vcheck_{char.lower()}_rl.json"), "--replays", str(Path.home() / "Slippi"),
                  *([] if n_local >= LOCAL_ENOUGH else ["--all-held-out"]), *dev], log)
         report[char] = "ok" if rc == 0 else "value_check failed"

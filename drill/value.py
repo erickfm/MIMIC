@@ -9,8 +9,8 @@ outcomes. The trunk is frozen.
 
   extract: replays (any player of CHAR, current or old Slippi) -> features + labels (.npz)
   train:   fit the head, report held-out-game R^2
-  python3 tools/coach/value.py extract --char FALCO --replays ~/Slippi --out data/coach_rank/vfeat_falco.npz
-  python3 tools/coach/value.py train --data data/coach_rank/vfeat_falco.npz --out data/coach_rank/value_falco.pt
+  python3 drill/value.py extract --char FALCO --replays ~/Slippi --out data/coach_rank/vfeat_falco.npz
+  python3 drill/value.py train --data data/coach_rank/vfeat_falco.npz --out data/coach_rank/value_falco.pt
 """
 import argparse, glob, hashlib, os, struct, sys, time
 from concurrent.futures import ProcessPoolExecutor
@@ -18,8 +18,8 @@ from pathlib import Path
 
 import numpy as np
 
-ROOT = Path(__file__).resolve().parents[2]
-for p in (ROOT, ROOT / "tools", ROOT / "tools" / "coach"):
+ROOT = Path(__file__).resolve().parents[1]
+for p in (ROOT, ROOT / "tools", ROOT / "drill"):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 

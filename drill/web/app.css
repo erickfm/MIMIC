@@ -193,6 +193,17 @@ input[type=text], select { background: var(--bg); border: 1px solid var(--line);
 .live .cmp.me{border-color:rgba(76,201,240,.55);background:rgba(76,201,240,.07)}
 .live .cmp b{font-size:16px}
 .live .row2{display:flex;flex-wrap:wrap;gap:8px}
+.live .speeds{align-items:center}
+.live .rephead{display:flex;justify-content:space-between;align-items:baseline;gap:8px;font-size:14px}
+.live .bigmsg.small{font-size:16px;font-weight:600;padding:4px 0 0}
+.live .repnow{padding:8px 12px;border:1px solid var(--line);border-radius:10px;font-size:14px}
+.live .repnow.hit{border-color:rgba(87,214,141,.55);background:rgba(87,214,141,.07)}
+.live .tally{display:flex;flex-direction:column;gap:4px;font-size:13.5px;line-height:1.5}
+.live .reps{display:flex;flex-direction:column;gap:2px;font-size:13px}
+.live .repline{display:grid;grid-template-columns:22px 18px 1fr auto;gap:6px;align-items:baseline}
+.live .repline .lbl{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.live .hit{color:#57d68d}
+.live .miss{color:var(--dim)}
 .states{display:flex;flex-wrap:wrap;gap:4px;margin:4px 0 10px}
 .states .on{background:rgba(76,201,240,.18);border-color:rgba(76,201,240,.6);color:#e8ebf2}
 .warnline{font-size:13px;color:var(--warn,#ffb703);border:1px solid rgba(255,183,3,.35);border-radius:10px;padding:8px 10px;margin-bottom:8px}

@@ -8,15 +8,15 @@ sides played by the BC models). Measures:
      rollout's own 5-second score (can V stand in for the rest of a rollout?), and how much it
      shrinks the spread between tries from the same spot (what the review needs).
 
-  python3 tools/coach/value_check.py --char FALCO --value data/coach_rank/value_falco.pt --n 80
+  python3 drill/value_check.py --char FALCO --value data/coach_rank/value_falco.pt --n 80
 """
 import argparse, json, os, random, sys
 from pathlib import Path
 
 import numpy as np
 
-ROOT = Path(__file__).resolve().parents[2]
-for p in (ROOT, ROOT / "tools", ROOT / "tools" / "coach"):
+ROOT = Path(__file__).resolve().parents[1]
+for p in (ROOT, ROOT / "tools", ROOT / "drill"):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 

@@ -10,15 +10,15 @@ computation without the graph). The sim state at F is checked against the record
 
 Every rollout can be written as a .slp: the real game up to F, then the branch.
 
-  python3 tools/coach/branch.py GAME.slp --frame 4200 --k 8 --horizon 300 --out-dir /tmp/b
+  python3 drill/branch.py GAME.slp --frame 4200 --k 8 --horizon 300 --out-dir /tmp/b
 """
 import argparse, json, os, struct, sys, threading, time
 from pathlib import Path
 
 import numpy as np
 
-ROOT = Path(__file__).resolve().parents[2]
-for p in (ROOT, ROOT / "tools", ROOT / "tools" / "coach"):
+ROOT = Path(__file__).resolve().parents[1]
+for p in (ROOT, ROOT / "tools", ROOT / "drill"):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
@@ -157,7 +157,7 @@ class Brancher:
     def _run(self, slp, F, k, horizon, policies, temperature, out_dir, progress, value_at=None, place=None,
              pads_slp=None, force=None):
         """value_at: (port, [steps]): after each listed step, keep that side's model features at its
-        newest frame (the input to tools/coach/value.Value), per rollout.
+        newest frame (the input to drill/value.Value), per rollout.
         place: (PF, {port: (x, y, facing, percent)}[, {port: state}]): the lab. After frame PF the fighters
         are put there (MeleeSim.place); the models' history starts over after it. Needs F > PF. With
         states ("stand", "crouch", "shield", "ledge"; "air" = as placed) the fighters then press what

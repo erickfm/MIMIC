@@ -13,7 +13,7 @@ clustered by game, and game-level AUROC between sets (per-game mean excess, and 
 NLL for comparison). Run with several --ctx values: if the model adapts to the player's own
 history, the rank gap shrinks as K grows.
 
-  python3 tools/coach/rank_test.py --ckpt runs/fox-M-bc2-mlr01-s1/policy/model.pt \
+  python3 drill/rank_test.py --ckpt runs/fox-M-bc2-mlr01-s1/policy/model.pt \
       --set master=data/fox_full_hf/fox:val --set diamond=data/coach_rank/shards_diamond:all \
       --set platinum=data/coach_rank/shards_platinum:all --ctx 180 30 --out results.json
 """
@@ -24,7 +24,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT)); sys.path.insert(0, str(ROOT / "tools"))
 import train as T                                        # noqa: E402
 from eval_last_frame import KEYS, load                    # noqa: E402

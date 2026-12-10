@@ -14,16 +14,16 @@ Each is scored like the coach scores tries: damage dealt - taken over the stretc
 plus V after it.
 
 Runs on the CPU (the GPU may be training):
-  python3 tools/coach/realism_check.py --code WAVE#666 --char FALCO --n 60
-  python3 tools/coach/realism_check.py --code STUC#911 --char FOX --n 60
+  python3 drill/realism_check.py --code WAVE#666 --char FALCO --n 60
+  python3 drill/realism_check.py --code STUC#911 --char FOX --n 60
 """
 import argparse, collections, json, random, sys, time
 from pathlib import Path
 
 import numpy as np
 
-ROOT = Path(__file__).resolve().parents[2]
-for p in (ROOT, ROOT / "tools", ROOT / "tools" / "coach"):
+ROOT = Path(__file__).resolve().parents[1]
+for p in (ROOT, ROOT / "tools", ROOT / "drill"):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 

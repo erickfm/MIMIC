@@ -13,7 +13,7 @@ conditioned on the earlier heads' samples) and the damage each side took.
 If the model copies the human, `you` starts above `bot` and falls to it as its own inputs fill
 the context (by ~180 frames). A gap that persists is the situation, not the history.
 
-  python3 tools/coach/copy_test.py --replays ~/Slippi --code WAVE --char FALCO --n 64 \
+  python3 drill/copy_test.py --replays ~/Slippi --code WAVE --char FALCO --n 64 \
       --out data/coach_rank/copy_test_falco.json
 """
 import argparse, glob, json, os, random, struct, sys
@@ -22,8 +22,8 @@ from pathlib import Path
 
 import numpy as np
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT)); sys.path.insert(0, str(ROOT / "tools")); sys.path.insert(0, str(ROOT / "tools" / "coach"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT)); sys.path.insert(0, str(ROOT / "tools")); sys.path.insert(0, str(ROOT / "drill"))
 
 POLICY = {"FALCO": "hf_eval/falco", "FOX": "runs/fox-M-bc2-mlr01-s1/policy", "LUIGI": "hf_eval/luigi",
           "CPTFALCON": "hf_eval/cptfalcon", "MARTH": "hf_eval/marth", "SHEIK": "hf_eval/sheik",

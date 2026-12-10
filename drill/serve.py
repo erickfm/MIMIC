@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""The coach app's server: serves the web app (tools/coach/web) and its API, runs branches.
+"""Drill's server: serves the web app (drill/web) and its API, runs branches.
 
-  python3 tools/coach/serve.py            # then open http://localhost:8765
+  python3 drill/serve.py            # then open http://localhost:8765
 
 The browser draws everything (the replay viewer reads the player's own game files, which never
 leave the browser). This server reads the replay folder, finds decision points, and runs the
-native sim + models to branch from a game (tools/coach/branch.py). Nothing here sends game
+native sim + models to branch from a game (drill/branch.py). Nothing here sends game
 files anywhere.
 """
 import argparse, collections, hashlib, json, mimetypes, os, queue, re, shutil, subprocess, sys, threading, time, traceback, uuid
@@ -15,13 +15,16 @@ from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[1]
 for p in (ROOT, ROOT / "tools", Path(__file__).resolve().parent):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
 WEB = Path(__file__).with_name("web")
-HOME = Path(os.environ.get("COACH_HOME", Path.home() / ".cache" / "mimic-coach"))
+# everything the server writes goes here (the program's own folder may be read-only); DRILL_HOME is
+# the same setting under the app's name. The folder name stays mimic-coach so existing installs keep
+# their reviews and models.
+HOME = Path(os.environ.get("COACH_HOME") or os.environ.get("DRILL_HOME") or Path.home() / ".cache" / "mimic-coach")
 CONFIG = HOME / "config.json"
 STAGES = {2: "Fountain of Dreams", 3: "Pokémon Stadium", 8: "Yoshi's Story", 28: "Dream Land",
           31: "Battlefield", 32: "Final Destination"}
@@ -37,19 +40,42 @@ POLICY = {"FALCO": "hf_eval/falco", "FOX": "runs/fox-M-bc2-mlr01-s1/policy", "LU
           "DOC": "hf_eval/doc", "MARIO": "hf_eval/mario", "LINK": "hf_eval/link", "YLINK": "hf_eval/ylink",
           "ROY": "hf_eval/roy", "DK": "hf_eval/dk", "BOWSER": "hf_eval/bowser", "NESS": "hf_eval/ness",
           "MEWTWO": "hf_eval/mewtwo", "GAMEANDWATCH": "hf_eval/gameandwatch"}
-# tools/coach/policies.json, when present, overrides POLICY ({char: path under the repo}): written by
-# tools/coach/after_queue.py to switch the coach to RL policies once their value models are retrained
-_POLICY_FILE = ROOT / "tools" / "coach" / "policies.json"
+# drill/policies.json, when present, overrides POLICY ({char: path under the repo}): written by
+# drill/after_queue.py to switch Drill to RL policies once their value models are retrained
+_POLICY_FILE = ROOT / "drill" / "policies.json"
 if _POLICY_FILE.is_file():
     POLICY.update(json.loads(_POLICY_FILE.read_text()))
 HF_REPO = "erickfm/MIMIC"
 HF_DIR = {"FOX": "fox"}   # otherwise the local hf_eval/<name> folder's name
 
 
-# The coach's own models on Hugging Face (tools/coach/upload_coach.py): coach/manifest.json lists the
+# The coach's own models on Hugging Face (drill/upload_coach.py): coach/manifest.json lists the
 # characters; coach/<char>/policy/ is the policy the coach uses and coach/<char>/value.pt its value model.
 COACH_HF = HOME / "models" / "coach"
 _MANIFEST = None
+
+
+# model downloads, for /api/models: {key: {what, state (downloading/done/error), folder, started, error}}
+DOWNLOADS = {}
+
+
+def downloading(key, what, folder, fn):
+    """Run a Hugging Face download, recording it in DOWNLOADS (bytes come from the folder's size)."""
+    d = DOWNLOADS[key] = dict(what=what, state="downloading", folder=str(folder), started=time.time(), error=None)
+    try:
+        out = fn()
+        d.update(state="done", finished=time.time())
+        return out
+    except Exception as e:
+        d.update(state="error", error=str(e)[:300])
+        raise
+
+
+def folder_bytes(folder):
+    try:
+        return sum(f.stat().st_size for f in Path(folder).rglob("*") if f.is_file())
+    except OSError:
+        return 0
 
 
 def coach_manifest():
@@ -59,7 +85,8 @@ def coach_manifest():
         f = COACH_HF / "manifest.json"
         try:   # the current one (models may have been updated), else the last one fetched
             from huggingface_hub import hf_hub_download
-            hf_hub_download(HF_REPO, "coach/manifest.json", local_dir=str(COACH_HF.parent))
+            downloading("manifest", "the list of models", COACH_HF,
+                        lambda: hf_hub_download(HF_REPO, "coach/manifest.json", local_dir=str(COACH_HF.parent)))
         except Exception:
             pass
         try:
@@ -77,14 +104,15 @@ def sync_coach_values():
         if not local.is_file():
             try:
                 from huggingface_hub import hf_hub_download
-                hf_hub_download(HF_REPO, f"coach/{char.lower()}/value.pt", local_dir=str(COACH_HF.parent))
+                downloading(f"value:{char}", f"{char} review model", COACH_HF / char.lower(),
+                            lambda: hf_hub_download(HF_REPO, f"coach/{char.lower()}/value.pt", local_dir=str(COACH_HF.parent)))
             except Exception as e:
                 print(f"couldn't download the {char} value model: {e}", flush=True)
 
 
 def policy_dir(char):
     """The policy folder for a character; downloaded from the Hugging Face model repo the first
-    time it's needed when it isn't on this machine (the coach's own copy when there is one)."""
+    time it's needed when it isn't on this machine (Drill's own copy when there is one)."""
     d = ROOT / POLICY[char]
     if (d / "model.pt").is_file():
         return str(d)
@@ -93,11 +121,13 @@ def policy_dir(char):
     from huggingface_hub import snapshot_download
     if char in coach_manifest():
         sub = f"{char.lower()}/policy"
-        snapshot_download(HF_REPO, allow_patterns=[f"coach/{sub}/*"], local_dir=str(COACH_HF.parent))
+        downloading(f"policy:{char}", f"{char} model", COACH_HF / sub,
+                    lambda: snapshot_download(HF_REPO, allow_patterns=[f"coach/{sub}/*"], local_dir=str(COACH_HF.parent)))
         out = str(COACH_HF / sub)
     else:
         name = HF_DIR.get(char, Path(POLICY[char]).name)
-        snapshot_download(HF_REPO, allow_patterns=[f"{name}/*"], local_dir=str(HOME / "models"))
+        downloading(f"policy:{char}", f"{char} model", HOME / "models" / name,
+                    lambda: snapshot_download(HF_REPO, allow_patterns=[f"{name}/*"], local_dir=str(HOME / "models")))
         out = str(HOME / "models" / name)
     _FETCHED[char] = out
     return out
@@ -106,11 +136,11 @@ def policy_dir(char):
 _FETCHED = {}
 
 
-# models of specific players ({connect code: {char: policy dir}}, tools/coach/player_models.json): an
-# opponent with one is played by it instead of the generic model when the coach tries alternatives.
+# models of specific players ({connect code: {char: policy dir}}, drill/player_models.json): an
+# opponent with one is played by it instead of the generic model when Drill tries alternatives.
 # Only models that predict that player's real inputs clearly better than the generic one go in
-# (tools/coach/player_model.py eval on held-out games).
-_PLAYER_FILE = ROOT / "tools" / "coach" / "player_models.json"
+# (drill/player_model.py eval on held-out games).
+_PLAYER_FILE = ROOT / "drill" / "player_models.json"
 PLAYER_MODELS = json.loads(_PLAYER_FILE.read_text()) if _PLAYER_FILE.is_file() else {}
 
 
@@ -182,7 +212,7 @@ class Iso:
             if h[:6] != b"GALE01":
                 raise ValueError("not an NTSC Melee disc")
             if h[7] != 2:
-                raise ValueError(f"Melee version 1.0{h[7]}, the coach needs 1.02")
+                raise ValueError(f"Melee version 1.0{h[7]}, Drill needs 1.02")
             dol, fst, fsz = struct.unpack(">III", h[0x420:0x42C])
             f.seek(fst)
             d = f.read(fsz)
@@ -459,7 +489,7 @@ def load_value(char, device):
         made_on = v.policy or (str(ROOT / LEGACY_V_POLICY[char]) if char in LEGACY_V_POLICY else None)
     if not made_on or v.policy_sha1 or Path(made_on).resolve() != Path(now).resolve():
         print(f"value model for {char} was trained on {made_on}, the coach now uses {now}: not used "
-              f"(retrain it: tools/coach/value.py extract --char {char} --policy {now} ...)", flush=True)
+              f"(retrain it: drill/value.py extract --char {char} --policy {now} ...)", flush=True)
         return None
     return v
 
@@ -488,7 +518,7 @@ WATCH = 180   # frames a try runs after the decision, for watching (3 s)
 
 def stretch_of(wait):
     """Frames a decision is judged over: from the moment you could act to 20 frames after you
-    committed, at most 60 (as in tools/coach/outcome_test.py)."""
+    committed, at most 60 (as in drill/outcome_test.py)."""
     return int(min(60, wait + 20))
 
 
@@ -516,6 +546,7 @@ class Jobs:
         self.iso_path = None
         self.values = {}
         self.reviews = {}
+        self.live_active = lambda: False   # set by App: someone is playing live (Try it yourself, practice)
         threading.Thread(target=self.loop, daemon=True).start()
 
     def submit(self, kind, game, an, **kw):
@@ -545,7 +576,14 @@ class Jobs:
             if job.get("cancel"):
                 raise Cancelled()
             job["progress"] = round(scale(f) if scale else f, 3)
+            self.hold_for_live(job)
         return cb
+
+    def hold_for_live(self, job):
+        """Live play runs one frame every 16 ms on the CPU; a job's sims and models running beside it
+        make frames late. Jobs wait while someone plays (they continue when the panel closes)."""
+        while self.live_active() and not job.get("cancel"):
+            time.sleep(0.05)
 
     def value(self, char):
         if self.values.get(char) is None:
@@ -652,6 +690,7 @@ class Jobs:
         lock = self.brancher.lock
         def between(f):
             job["progress"] = round(0.95 * f, 3)
+            self.hold_for_live(job)
             if self.urgent():   # the player asked for something: do it first (a CPU review takes minutes)
                 lock.release()
                 try:
@@ -1125,6 +1164,9 @@ class App:
         self.pattern_cache = {}
         self.iso, self.iso_from, self.iso_path = find_iso(self.cfg)
         self.live, self.cpu, self.cpu_values = {}, None, {}   # live play: sessions, CPU models
+        self.attempts = {}                                    # finished attempts' .slp, by session id
+        self.jobs.live_active = lambda: any(s.state in ("preparing", "ready", "live") for s in list(self.live.values()))
+        self.scripted_player = False                          # --scripted-player (tests)
         self.jobs.iso_path = self.iso_path if self.iso else None
         self.lib.rescan(self.cfg["replay_dir"])
         threading.Thread(target=sync_coach_values, daemon=True).start()
@@ -1143,10 +1185,16 @@ class App:
             self.cpu_values[char] = load_value(char, "cpu")
         return self.cpu_values[char]
 
-    def start_live(self, g, an, frame, speed=1.0, lab=None):
+    def start_live(self, g, an, frame, speed=1.0, lab=None, lead=60, script=None):
+        """lead: frames of the real game before the moment (practice reps after the first use less).
+        script: {port: slp} that side presses these recorded inputs (tests, --scripted-player)."""
         from live import LiveSession
         for old in list(self.live.values()):          # one at a time
             old.stop()
+            if (old.result or {}).get("slp"):          # a finished attempt stays downloadable
+                self.attempts[old.id] = old.result["slp"]
+        while len(self.attempts) > 50:
+            self.attempts.pop(next(iter(self.attempts)))
         self.live.clear()
         me, opp = an["me"], an["opp"]
         pt = point_at(an["points"], frame)
@@ -1154,8 +1202,8 @@ class App:
         sid = uuid.uuid4().hex[:12]
         sess = LiveSession(self.cpu_models(), g["path"], (me["port"], me["char"]), (opp["port"], opp["char"]),
                            frame, stretch_of(pt["wait"] if pt and not lab else 40), bot, policy_dir(me["char"]),
-                           self.cpu_value(me["char"]), iso=self.iso_path if self.iso else None, lead=60, after=WATCH,
-                           out_dir=HOME / "live" / sid,
+                           self.cpu_value(me["char"]), iso=self.iso_path if self.iso else None, lead=lead, after=WATCH,
+                           out_dir=HOME / "live" / sid, script=script,
                            place=(int(lab["at"]), {int(q): tuple(map(float, x)) for q, x in lab["place"].items()},
                                   lab.get("states") or {}) if lab else None)
         sess.id, sess.bot_kind, sess.game = sid, kind, g["id"]
@@ -1311,9 +1359,21 @@ class Handler(BaseHTTPRequestHandler):
                                        me=a.me(), codes=a.lib.codes(), games=len(a.lib.games), scanning=a.lib.scanning,
                                        gpu=torch.cuda.is_available() and a.jobs.device != "cpu",
                                        iso=dict(ok=a.iso is not None, source=a.iso_from, path=a.iso_path)))
+        if p == "/api/models":
+            # what's on this machine and what's downloading (a policy downloads the first time it's needed)
+            def have_policy(char):
+                name = HF_DIR.get(char, Path(POLICY[char]).name)
+                return any((d / "model.pt").is_file() for d in (ROOT / POLICY[char], COACH_HF / char.lower() / "policy",
+                                                                 HOME / "models" / name))
+            chars = {c: dict(policy=have_policy(c), review=value_path(c) is not None) for c in POLICY}
+            dl = {k: dict(v, bytes=folder_bytes(v["folder"])) for k, v in list(DOWNLOADS.items())}
+            return self.send_json(dict(chars=chars, downloads=dl,
+                                       downloading=any(v["state"] == "downloading" for v in dl.values())))
         m = re.fullmatch(r"/api/live/(\w+)(/prefix\.slp|/stream|/attempt\.slp)?", p)
         if m:
             sess = a.live.get(m.group(1))
+            if sess is None and m.group(2) == "/attempt.slp" and m.group(1) in a.attempts:
+                return self.send_file(a.attempts[m.group(1)], "application/octet-stream")
             if sess is None:
                 return self.send_json(dict(error="That attempt is over; start again."), 404)
             what = m.group(2)
@@ -1448,8 +1508,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(dict(error=why), 400)
             an = analyse(g, a.me())
             lab = b.get("lab")
+            lead = max(10, min(60, int(b.get("lead", 60))))
             frame = max(60 - 123, min(int(lab["at"]) + 1 if lab else int(b["frame"]), an["last"] - 2))
-            sess = a.start_live(g, an, frame, lab=lab)
+            script = None
+            fl = b.get("follow") or {}
+            if a.scripted_player and not lab and re.fullmatch(r"\w+", str(fl.get("job", ""))) and str(fl.get("try", "")).isdigit():
+                # testing without a controller: your side presses the followed try's inputs, through the
+                # same pad conversion the page's controller goes through (live.json_from_pad)
+                hit = next((HOME / "branches" / fl["job"]).glob(f"branch_*_{fl['try']}.slp"), None)
+                if hit:
+                    script = {an["me"]["port"]: str(hit)}
+            sess = a.start_live(g, an, frame, lab=lab, lead=lead, script=script)
             return self.send_json(dict(sess.status(), id=sess.id, bot_kind=sess.bot_kind))
         m = re.fullmatch(r"/api/live/(\w+)/(pad|go|stop)", p)
         if m:
@@ -1559,7 +1628,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def gpu_in_use():
-    """True when another program (training, a game) has the GPU: the coach then stays on the CPU."""
+    """True when another program (training, a game) has the GPU: Drill then stays on the CPU."""
     try:
         out = subprocess.run(["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"],
                              capture_output=True, text=True, timeout=10).stdout
@@ -1570,8 +1639,11 @@ def gpu_in_use():
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--port", type=int, default=8765, help="0: any free port (the one bound is printed)")
     ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--scripted-player", action="store_true",
+                    help="testing without a controller: in live play, your side presses the inputs of the "
+                         "master's try being followed")
     ap.add_argument("--device", default=None,
                     help="cuda or cpu (default: cuda if available and no other program is using it, else cpu)")
     a = ap.parse_args()
@@ -1583,8 +1655,9 @@ def main():
         if d.is_dir() and time.time() - d.stat().st_mtime > 86400:
             shutil.rmtree(d, ignore_errors=True)
     Handler.app = App(dev)
+    Handler.app.scripted_player = a.scripted_player
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
-    print(f"Coach is running: open http://localhost:{a.port}  (models on {dev})", flush=True)
+    print(f"Drill is running: open http://localhost:{srv.server_address[1]}  (models on {dev})", flush=True)
     srv.serve_forever()
 
 

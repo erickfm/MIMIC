@@ -6,14 +6,14 @@ coach/manifest.json listing them. The coach downloads them (serve.py: policy_dir
 Only pairs that belong together go up: a value model whose recorded policy (by content, sha1 of
 model.pt) is the policy the coach uses for that character now.
 
-  python3 tools/coach/upload_coach.py              # what would go up (nothing is sent)
-  python3 tools/coach/upload_coach.py --push       # upload (the owner confirms first)
+  python3 drill/upload_coach.py              # what would go up (nothing is sent)
+  python3 drill/upload_coach.py --push       # upload (the owner confirms first)
 """
 import argparse, json, shutil, sys, tempfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-for p in (ROOT, ROOT / "tools", ROOT / "tools" / "coach"):
+ROOT = Path(__file__).resolve().parents[1]
+for p in (ROOT, ROOT / "tools", ROOT / "drill"):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 

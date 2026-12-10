@@ -3,7 +3,7 @@
 downloading the whole tarball. Keeps a game only if every Fox port in it has the wanted rank
 (per-port rank is in netplay.name, as in tools/filter_masterfox.py).
 
-  python3 tools/coach/fetch_rank_slp.py --rank diamond --n 1000 --out data/coach_rank/diamond
+  python3 drill/fetch_rank_slp.py --rank diamond --n 1000 --out data/coach_rank/diamond
 """
 import argparse, io, tarfile
 from pathlib import Path

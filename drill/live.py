@@ -46,7 +46,7 @@ class LiveSession:
                  after=180, out_dir=None, ghost=None, script=None, place=None):
         """cpu: a branch.Brancher on the CPU (models). me/opp: (port, libmelee char). moment: the game
         frame the player takes over at; the attempt runs `after` frames past the stretch.
-        value: tools/coach/value.Value or None. script: {port: slp} feed these recorded inputs
+        value: drill/value.Value or None. script: {port: slp} feed these recorded inputs
         instead of the player/bot (tests). place: (at, {port: (x, y, facing, percent)}, {port: state})
         the lab: after frame `at` the fighters are put there and settle into their states
         (branch.settle_wire); the attempt starts there, with no run-up."""
@@ -223,7 +223,7 @@ class LiveSession:
             self._set("live")
             bot, mine = self.sides[self.opp[0]], self.sides[self.me[0]]
             mp, op = self.me[0], self.opp[0]
-            snaps, gs = [], self.parser.parse(self.cur)
+            snaps, trace, gs = [], [], self.parser.parse(self.cur)
             period = 1.0 / (60.0 * self.speed)
             t_next = time.perf_counter()
             vfeat, written = None, None
@@ -245,6 +245,7 @@ class LiveSession:
                         ctrl = bot["build"](gs, self.prev_from(cs), bot["ctx"])["self_controller"][0].numpy()
                         bot["pol"].last_idx[0] = torch.tensor(ctrl_indices(ctrl))
                     snaps.append(self._snap(gs))
+                    trace.append(self._trace(gs))
                     # my side's window (no decision: the player decides)
                     fr = mine["build"](gs, self.prev_from(gs.players[mp + 1].controller_state), mine["ctx"])
                     for k, v in fr.items():
@@ -264,8 +265,9 @@ class LiveSession:
                         idx = bot["pol"].step(feats)
                         self.timing["bot_ms"].append(1000 * (time.perf_counter() - t))
                         wire[8 * op:8 * op + 8] = pads_from_indices(idx)[0].tobytes()
-                    if mp in self.scripts:
-                        p = pad_from_json(json_from_pad(self.pad_from_pre(self.scripts[mp][(f + 1, mp, 0)])))
+                    if mp in self.scripts:      # (past the end of the recording: hands off)
+                        rec_ = self.scripts[mp].get((f + 1, mp, 0))
+                        p = pad_from_json(json_from_pad(self.pad_from_pre(rec_))) if rec_ is not None else self.Pad()
                     else:
                         p = self.pad or self.Pad()
                         if self.latch:
@@ -302,7 +304,8 @@ class LiveSession:
                 self.writer.add(self.cur)
                 self._emit("f", bytes(self.writer.raw[n0:]))
             snaps.append(self._snap(gs))
-            self._finish(snaps, vfeat)
+            trace.append(self._trace(gs))
+            self._finish(snaps, vfeat, trace)
         except Exception as e:
             self._set("error", error=str(e)[:300])
             raise
@@ -321,7 +324,12 @@ class LiveSession:
         return {p: (float(gs.players[p + 1].percent), int(gs.players[p + 1].stock))
                 for p in (self.me[0], self.opp[0])}
 
-    def _finish(self, snaps, vfeat):
+    def _trace(self, gs):
+        """(my action state, my x, the opponent's action state, their x): what labels.describe reads."""
+        a, b = gs.players[self.me[0] + 1], gs.players[self.opp[0] + 1]
+        return int(a.action.value), float(a.position.x), int(b.action.value), float(b.position.x)
+
+    def _finish(self, snaps, vfeat, trace=()):
         mp, op = self.me[0], self.opp[0]
         seg = snaps[:self.stretch + 1]
         dmg = lambda p: float(sum(max(0.0, b[p][0] - a[p][0]) for a, b in zip(seg, seg[1:])))
@@ -340,10 +348,16 @@ class LiveSession:
             self.writer.write(str(path), metadata=dict(
                 startAt=_dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 lastFrame=int(self.cur.index), playedOn="mimic-coach"))
+        # what the player did, named the way the master's tries are grouped (their first move)
+        label = None
+        if trace and not self.place:
+            from labels import describe
+            label = describe(self.me[1], [t[0] for t in trace], [t[1] for t in trace], [t[3] for t in trace])
         bot = sorted(self.timing["bot_ms"])
         self.result = dict(expected=expected, realized=round(realized, 1), frames=len(snaps),
                            dealt=round(whole(op), 1), taken=round(whole(mp), 1),
                            complete=len(seg) > self.stretch, slp=str(path) if path else None,
+                           label=label, move=label.split(" → ")[0] if label else None,
                            timing=dict(ticks=self.timing["ticks"], late=self.timing["late"],
                                        max_late_ms=round(self.timing["max_ms"], 1),
                                        bot_ms_p50=round(bot[len(bot) // 2], 1) if bot else None,
