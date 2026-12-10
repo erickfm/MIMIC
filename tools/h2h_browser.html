@@ -1,0 +1,683 @@
+<title>MIMIC H2H Browser</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&family=Saira+Semi+Condensed:wght@500;600;700&display=swap">
+<style>
+/* Layout: a dark instrument band on top (name, search, build time); a left rail with the character list and the selected
+   character's lineage tree; the main pane shows the home, character or model view as flat tables, a forest-plot rating
+   ladder and a win-rate matrix. Blue = the row/first model wins, red = it loses, grey = the 95% interval overlaps even;
+   amber marks the current selection and the rating reference. */
+:root {
+  --bg: #edf0f2; --surface: #fbfcfd; --sunk: #e3e7eb; --cell: #e7eaee;
+  --ink: #141920; --ink-2: #39424f; --muted: #5c6575; --faint: #8a93a1; --line: #d5dae0; --line-2: #b9c1cb;
+  --win: #1d5ea8; --loss: #bf3f29; --neutral: #a3abb6; --on-strong: #ffffff;
+  --mark: #c98a0b; --mark-bg: #fbefc9; --mark-ink: #7a5200;
+  --band: #151a21; --band-ink: #eef1f5; --band-muted: #9aa4b2; --band-line: #2a313b; --band-field: #20262f;
+  --shadow: rgb(15 20 30 / .16);
+  --display: "Saira Semi Condensed", "Arial Narrow", system-ui, sans-serif;
+  --body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #0e1115; --surface: #151a20; --sunk: #1c222a; --cell: #1e242c;
+  --ink: #e6e9ee; --ink-2: #c3cad4; --muted: #97a0ad; --faint: #6b7481; --line: #252b34; --line-2: #363e49;
+  --win: #5d9de6; --loss: #ee7a62; --neutral: #58616d; --on-strong: #0e1115;
+  --mark: #e0aa3e; --mark-bg: #362b13; --mark-ink: #f0c562;
+  --band: #080a0d; --band-ink: #e6e9ee; --band-muted: #8b95a2; --band-line: #222831; --band-field: #151a20;
+  --shadow: rgb(0 0 0 / .5); color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #0e1115; --surface: #151a20; --sunk: #1c222a; --cell: #1e242c;
+  --ink: #e6e9ee; --ink-2: #c3cad4; --muted: #97a0ad; --faint: #6b7481; --line: #252b34; --line-2: #363e49;
+  --win: #5d9de6; --loss: #ee7a62; --neutral: #58616d; --on-strong: #0e1115;
+  --mark: #e0aa3e; --mark-bg: #362b13; --mark-ink: #f0c562;
+  --band: #080a0d; --band-ink: #e6e9ee; --band-muted: #8b95a2; --band-line: #222831; --band-field: #151a20;
+  --shadow: rgb(0 0 0 / .5); color-scheme: dark }
+
+* { box-sizing: border-box }
+body { background: var(--bg); color: var(--ink); font: 14px/1.5 var(--body); }
+body::before { content: ""; position: fixed; inset: 0 0 auto; height: env(safe-area-inset-top, 0px); z-index: 30; background: var(--band) }
+a { color: inherit; text-decoration: none }
+a:hover { text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: 3px }
+:focus-visible { outline: 2px solid var(--mark); outline-offset: 2px; border-radius: 2px }
+h1, h2, h3 { margin: 0; text-wrap: balance }
+.mono, .num { font-family: var(--mono); font-variant-numeric: tabular-nums }
+.num { font-size: 12.5px }
+.faint { color: var(--faint) }
+.w { color: var(--win) } .l { color: var(--loss) } .dr { color: var(--faint) }
+.label, .eyebrow { font: 600 10.5px/1.4 var(--body); text-transform: uppercase; letter-spacing: .08em; color: var(--muted) }
+.eyebrow a { color: var(--ink-2); text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: 3px }
+
+/* ---- top band ---- */
+header.top { position: sticky; top: env(safe-area-inset-top, 0px); z-index: 20; background: var(--band); color: var(--band-ink); border-bottom: 1px solid var(--band-line) }
+header.top .in { position: relative; display: flex; align-items: center; gap: 10px 22px; max-width: 1640px; margin: 0 auto; padding-block: 10px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)) }
+.brand { display: flex; align-items: baseline; gap: 8px; flex: none; color: var(--band-ink) }
+.brand:hover { text-decoration: none }
+.brand .mk { font: 700 20px/1 var(--display); letter-spacing: .08em; text-transform: uppercase }
+.brand .sub { font: 500 15px/1 var(--display); letter-spacing: .03em; color: var(--band-muted) }
+.built { flex: 1 1 auto; min-width: 0; text-align: right; color: var(--band-muted); font: 12px var(--mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.search { position: relative; flex: 0 1 380px; min-width: 0 }
+.search input { width: 100%; font: 13px var(--mono); padding: 7px 34px 7px 10px; border-radius: 4px; border: 1px solid var(--band-line); background: var(--band-field); color: var(--band-ink); color-scheme: dark }
+.search input::placeholder { color: var(--band-muted) }
+.search input:focus { outline: 2px solid var(--mark); outline-offset: 0; border-color: transparent }
+.search kbd { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); font: 11px var(--mono); color: var(--band-muted); border: 1px solid var(--band-line); border-radius: 3px; padding: 0 5px; pointer-events: none }
+.search input:focus ~ kbd, .search input:not(:placeholder-shown) ~ kbd { display: none }
+.search ul { position: absolute; left: 0; right: 0; top: calc(100% + 6px); margin: 0; padding: 4px; list-style: none; background: var(--surface); color: var(--ink);
+  border: 1px solid var(--line-2); border-radius: 6px; box-shadow: 0 12px 32px var(--shadow); max-height: 62vh; overflow: auto; z-index: 25; min-width: min(460px, calc(100vw - 32px)) }
+.search li a { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 2px 12px; padding: 6px 8px; border-radius: 4px }
+.search li a .nm { overflow-wrap: anywhere; white-space: normal }
+.search li a .meta { font-size: 11.5px; color: var(--muted); white-space: nowrap }
+.search li a.on, .search li a:hover { background: var(--mark-bg); text-decoration: none }
+.search li.none { padding: 8px; color: var(--muted) }
+@media (max-width: 760px) {
+  .built, .search kbd { display: none }
+  .search { position: static; flex: 1 1 auto }
+  .search ul { left: max(16px, env(safe-area-inset-left, 0px)); right: max(16px, env(safe-area-inset-right, 0px)); min-width: 0 }
+}
+@media (max-width: 440px) { .brand .sub { display: none } }
+
+/* ---- page frame ---- */
+.wrap { display: grid; grid-template-columns: 264px minmax(0, 1fr); gap: 32px; max-width: 1640px; margin: 0 auto; padding-block: 24px 72px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)) }
+@media (max-width: 860px) { .wrap { grid-template-columns: minmax(0, 1fr); gap: 22px; padding-top: 14px } }
+
+/* ---- rail ---- */
+nav.rail { display: flex; flex-direction: column; gap: 22px; min-width: 0 }
+@media (min-width: 861px) { nav.rail { position: sticky; top: calc(56px + env(safe-area-inset-top, 0px) + 20px); align-self: start;
+  max-height: calc(100vh - 56px - 40px - env(safe-area-inset-top, 0px)); overflow: auto; padding-right: 6px; scrollbar-width: thin } }
+.rail-sec { display: flex; flex-direction: column; gap: 8px; min-width: 0 }
+.chars { display: grid; grid-template-columns: 1fr 1fr; gap: 1px 8px }
+.chars a { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; padding: 3px 7px; border-radius: 3px; font-size: 12.5px; color: var(--ink-2); white-space: nowrap; min-width: 0 }
+.chars a .t { overflow: hidden; text-overflow: ellipsis }
+.chars a .n { font: 11px var(--mono); color: var(--faint); font-variant-numeric: tabular-nums }
+.chars a:hover { background: var(--sunk); text-decoration: none }
+.chars a.on { background: var(--ink); color: var(--bg) } .chars a.on .n { color: inherit; opacity: .7 }
+@media (max-width: 860px) {
+  .chars { display: flex; overflow-x: auto; gap: 4px; padding-bottom: 4px; scrollbar-width: thin }
+  .chars a { flex: none; border: 1px solid var(--line-2); background: var(--surface) }
+  .chars a.on { border-color: var(--ink) }
+}
+details.r-tree > summary { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; cursor: pointer; list-style: none; padding-bottom: 6px; border-bottom: 1px solid var(--line-2) }
+details.r-tree > summary::-webkit-details-marker { display: none }
+details.r-tree > summary::after { content: "+"; font: 13px var(--mono); color: var(--faint) }
+details.r-tree[open] > summary::after { content: "−" }
+details.r-tree .hint { margin: 8px 0 8px }
+.tree, .tree ul { list-style: none; margin: 0; padding: 0 }
+.tree ul { margin-left: 7px; padding-left: 8px; border-left: 1px solid var(--line-2) }
+.tree a { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: baseline; padding: 1px 6px; border-radius: 3px; font: 11.5px/1.5 var(--mono); color: var(--ink-2) }
+.tree a .lb { overflow-wrap: anywhere }
+.tree a .rt { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums }
+.tree a:hover { background: var(--sunk); text-decoration: none }
+.tree a.dim { color: var(--faint) }
+.tree a.on { background: var(--mark-bg); color: var(--ink); box-shadow: inset 2px 0 var(--mark) }
+.dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-left: 5px; vertical-align: 1px; border: 1.5px solid var(--ink-2) }
+.dot.prod { background: var(--ink); border-color: var(--ink) } .dot.run { background: var(--mark); border-color: var(--mark) }
+
+/* ---- main ---- */
+main { min-width: 0; display: flex; flex-direction: column; gap: 40px }
+section { display: flex; flex-direction: column; gap: 10px; min-width: 0 }
+.sh { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; padding-bottom: 6px; border-bottom: 1px solid var(--line-2) }
+.sh h2 { font: 600 16px/1.2 var(--display); text-transform: uppercase; letter-spacing: .05em }
+.sh .ct { font: 12px var(--mono); color: var(--faint) }
+.hint { color: var(--muted); font-size: 12.5px; line-height: 1.55; max-width: 82ch; margin: 0 }
+.empty { color: var(--muted); padding: 18px; margin: 0 }
+
+.vhead { gap: 14px }
+.vt { font: 700 34px/1.05 var(--display); letter-spacing: .01em }
+.mt { font: 600 23px/1.25 var(--mono); letter-spacing: -.02em; overflow-wrap: anywhere }
+.mt .p, .mt .b { color: var(--faint); font-weight: 500 }
+.mt b { font-weight: 600 }
+.mt .chip { vertical-align: 5px }
+.strip { display: flex; flex-wrap: wrap; gap: 14px 40px; padding-block: 12px; border-block: 1px solid var(--line) }
+.stat { display: flex; flex-direction: column; gap: 2px; min-width: 0 }
+.stat .v { font: 600 28px/1.1 var(--display); font-variant-numeric: tabular-nums; letter-spacing: .01em }
+.stat .v.sm { font: 600 20px/1.4 var(--mono) }
+.stat .s { font: 12px var(--mono); color: var(--muted); overflow-wrap: anywhere }
+
+/* ---- tables ---- */
+.scroll { overflow-x: auto; min-width: 0; border: 1px solid var(--line-2); border-radius: 5px; background: var(--surface) }
+table { border-collapse: collapse; width: 100%; font-size: 13px }
+th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--line); vertical-align: middle; white-space: nowrap }
+thead th { font: 600 10.5px/1.3 var(--body); text-transform: uppercase; letter-spacing: .07em; color: var(--muted); background: var(--sunk); border-bottom: 1px solid var(--line-2); vertical-align: bottom }
+tfoot td { border-bottom: 0; background: var(--sunk); border-top: 1px solid var(--line-2) }
+th.sort { cursor: pointer; user-select: none } th.sort:hover { color: var(--ink) }
+tbody tr:last-child td { border-bottom: 0 }
+td.r, th.r { text-align: right }
+tbody tr:hover { background: var(--sunk) }
+tr.hl, tr.hl:hover { background: var(--mark-bg) }
+tr.hl td:first-child { box-shadow: inset 3px 0 var(--mark) }
+td.cn a { font: 600 15px/1.2 var(--display); letter-spacing: .02em }
+.rel { font: 10.5px var(--body); color: var(--muted); margin-left: 6px; text-transform: uppercase; letter-spacing: .05em }
+@media (max-width: 640px) { td.nc { white-space: normal; min-width: 13rem } td.nc .nm { white-space: normal } }
+
+/* model names: char prefix and BC base quiet, the last segment carries the identity */
+.nm { font: 12.5px var(--mono); overflow-wrap: anywhere }
+td .nm { white-space: nowrap; overflow-wrap: normal }
+.nm .p { color: var(--faint) }
+.nm .b { color: var(--muted) }
+.nm b { font-weight: 600; color: var(--ink) }
+a.nm:hover b { text-decoration: underline; text-decoration-color: var(--mark); text-underline-offset: 3px }
+a.nm:hover { text-decoration: none }
+
+.chip { display: inline-block; margin-left: 6px; padding: 0 5px; border-radius: 3px; font: 600 9.5px/15px var(--body); letter-spacing: .06em; text-transform: uppercase;
+  vertical-align: 1px; border: 1px solid var(--ink-2); color: var(--ink-2); white-space: nowrap }
+.chip.prod { background: var(--ink); border-color: var(--ink); color: var(--surface) }
+.chip.run { background: var(--mark-bg); border-color: var(--mark); color: var(--mark-ink) }
+
+/* win % bar: 0–100% track, gridlines at 25/50/75, 95% interval band, point estimate */
+.wc { display: inline-flex; align-items: center; gap: 8px }
+.wc .num { min-width: 3.4em; text-align: right }
+.bar { position: relative; display: inline-block; flex: none; width: 150px; height: 16px; border-radius: 2px; background-color: var(--cell);
+  background-image: linear-gradient(90deg, transparent calc(25% - .5px), var(--line-2) calc(25% - .5px), var(--line-2) calc(25% + .5px), transparent calc(25% + .5px),
+    transparent calc(75% - .5px), var(--line-2) calc(75% - .5px), var(--line-2) calc(75% + .5px), transparent calc(75% + .5px)) }
+.bar::after { content: ""; position: absolute; left: 50%; top: -2px; bottom: -2px; width: 1px; margin-left: -.5px; background: var(--muted) }
+.bar i { position: absolute; top: 5px; bottom: 5px; border-radius: 1px; background: var(--neutral) }
+.bar b { position: absolute; top: 1px; bottom: 1px; width: 3px; margin-left: -1.5px; border-radius: 1px; background: var(--ink-2); box-shadow: 0 0 0 1px var(--surface); z-index: 1 }
+.bar.up i { background: color-mix(in oklab, var(--win) 55%, var(--cell)) } .bar.up b { background: var(--win) }
+.bar.dn i { background: color-mix(in oklab, var(--loss) 55%, var(--cell)) } .bar.dn b { background: var(--loss) }
+
+/* rating ladder */
+.refline { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; font-size: 12.5px; color: var(--muted) }
+.refline .who { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px }
+.key { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap }
+.key i { display: inline-block; width: 16px; height: 4px; border-radius: 1px; background: var(--neutral) }
+.key i.up { background: var(--win) } .key i.dn { background: var(--loss) }
+.key i.rf { width: 9px; height: 9px; transform: rotate(45deg); background: var(--mark) }
+.ladder td.nc, .ladder th.nc { position: sticky; left: 0; z-index: 1; background: var(--surface); box-shadow: inset -1px 0 var(--line) }
+.ladder thead th.nc { background: var(--sunk) } .ladder tfoot td.nc { background: var(--sunk) }
+.ladder tbody tr:hover td.nc { background: var(--sunk) }
+.ladder tbody tr.hl td.nc { background: var(--mark-bg) }
+.ladder tbody tr:nth-child(5n):not(:last-child) td { border-bottom-color: var(--line-2) }
+.ladder .rk { display: inline-block; min-width: 2.2em; margin-right: 6px; font: 11px var(--mono); color: var(--faint); text-align: right; font-variant-numeric: tabular-nums }
+.ladder td.trk, .ladder th.trk { width: 46%; min-width: 300px; padding-inline: 16px }
+.track { position: relative; height: 18px }
+.track .tick { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--line) }
+.track .tick.z { background: var(--mark); width: 1.5px }
+.track .ci { position: absolute; top: 7px; height: 4px; border-radius: 1px; background: var(--neutral) }
+.track .pt { position: absolute; top: 4.5px; width: 9px; height: 9px; margin-left: -4.5px; border-radius: 50%; background: var(--ink-2); box-shadow: 0 0 0 1.5px var(--surface) }
+.track.up .ci { background: color-mix(in oklab, var(--win) 60%, var(--cell)) } .track.up .pt { background: var(--win) }
+.track.dn .ci { background: color-mix(in oklab, var(--loss) 60%, var(--cell)) } .track.dn .pt { background: var(--loss) }
+.track.ref .pt { border-radius: 1px; transform: rotate(45deg); background: var(--mark) }
+.axis { position: relative; height: 15px; font: 400 10.5px/15px var(--mono); color: var(--muted); text-transform: none; letter-spacing: 0; font-variant-numeric: tabular-nums }
+.axis span { position: absolute; transform: translateX(-50%) }
+.axl { font: 600 10px/1.3 var(--body); color: var(--faint); text-transform: uppercase; letter-spacing: .07em; margin-bottom: 3px }
+tfoot .axl { margin: 3px 0 0 }
+button.ref { font: 500 11px var(--body); color: var(--muted); background: var(--surface); border: 1px solid var(--line-2); border-radius: 3px; padding: 1px 7px; cursor: pointer; white-space: nowrap }
+button.ref:hover { color: var(--ink); border-color: var(--ink-2) }
+tr.anchor td.act { font: 600 10px var(--body); color: var(--mark-ink); text-transform: uppercase; letter-spacing: .07em }
+
+/* win-rate matrix */
+.ro { min-height: 2.9em; font-size: 12.5px; color: var(--muted); display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; padding: 6px 10px; background: var(--sunk); border-radius: 4px }
+.ro .nm { white-space: normal; overflow-wrap: anywhere }
+.mx { padding: 10px 12px 12px 0 }
+.matrix { border-collapse: separate; border-spacing: 2px; width: auto; font: 9.5px var(--mono) }
+.matrix th, .matrix td { padding: 0; border: 0; white-space: nowrap; background: none }
+.matrix thead th { font: 500 9.5px/18px var(--mono); color: var(--faint); text-align: center; text-transform: none; letter-spacing: 0; border-radius: 2px }
+.matrix th.rl, .matrix th.corner { position: sticky; left: 0; z-index: 2; background: var(--surface); box-shadow: -4px 0 0 var(--surface), 4px 0 0 var(--surface) }
+.matrix th.rl { text-align: left; font: 11px var(--mono); color: var(--ink-2); text-transform: none; letter-spacing: 0; padding: 0 8px 0 12px; border-radius: 0 }
+.matrix th.rl > div { max-width: 19rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.matrix th.rl .rk { display: inline-block; min-width: 2em; margin-right: 6px; color: var(--faint); text-align: right }
+.matrix th.rl .b, .matrix th.rl .p { color: var(--faint) } .matrix th.rl b { font-weight: 500; color: var(--ink) }
+.matrix th.x { background: var(--mark-bg); color: var(--ink) }
+.matrix th.rl.x { box-shadow: -4px 0 0 var(--mark-bg), inset 3px 0 var(--mark) }
+.matrix td a, .matrix td span { display: block; width: 22px; height: 20px; line-height: 20px; text-align: center; border-radius: 2px; color: var(--ink); font-variant-numeric: tabular-nums }
+.matrix td a:hover { text-decoration: none }
+.matrix td a:hover, .matrix td a:focus-visible { outline: 2px solid var(--ink); outline-offset: 0; position: relative; z-index: 1 }
+.matrix td a.s { color: var(--on-strong) }
+.matrix td.na span { background: radial-gradient(circle, var(--line-2) 1.3px, transparent 1.8px) }
+.matrix td.self span { background: repeating-linear-gradient(45deg, var(--line-2) 0 1px, transparent 1px 4px) }
+@media (max-width: 640px) { .matrix th.rl > div { max-width: 36vw } }
+.mx-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; font-size: 12px; color: var(--muted) }
+.ramp { display: inline-flex; gap: 2px }
+.ramp span { width: 26px; height: 18px; line-height: 18px; text-align: center; font: 9.5px var(--mono); border-radius: 2px; color: var(--ink) }
+.ramp span.s { color: var(--on-strong) }
+.sw { display: inline-block; width: 18px; height: 18px; border-radius: 2px; vertical-align: middle; margin-right: 5px; background-color: var(--surface); border: 1px solid var(--line) }
+.sw.na { background-image: radial-gradient(circle, var(--line-2) 1.3px, transparent 1.8px) }
+.sw.self { background-image: repeating-linear-gradient(45deg, var(--line-2) 0 1px, transparent 1px 4px) }
+
+/* model page */
+.mgrid { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 24px 40px; align-items: start }
+@media (max-width: 1080px) { .mgrid { grid-template-columns: minmax(0, 1fr) } }
+.block { display: flex; flex-direction: column; gap: 8px; min-width: 0 }
+.chain, .kids { list-style: none; margin: 0; padding: 0 }
+.chain li { position: relative; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 2px 14px; padding: 4px 0 4px 20px; min-width: 0 }
+.chain li::before { content: ""; position: absolute; left: 4px; top: 0; bottom: 0; width: 1px; background: var(--line-2) }
+.chain li:first-child::before { top: 50% } .chain li:last-child::before { bottom: 50% }
+.chain li::after { content: ""; position: absolute; left: 0; top: calc(50% - 4.5px); width: 9px; height: 9px; border-radius: 50%; background: var(--surface); border: 1.5px solid var(--muted) }
+.chain li.me::after { background: var(--mark); border-color: var(--mark) }
+.chain li .nm, .kids li .nm { white-space: normal; overflow-wrap: anywhere; min-width: 0 }
+.chain .meta, .kids .meta { font: 11.5px var(--mono); color: var(--muted); white-space: nowrap }
+.kids li { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 2px 14px; padding: 4px 0; border-bottom: 1px solid var(--line) }
+.kids li:last-child { border-bottom: 0 }
+.spec { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 7px 18px; margin: 0; padding: 12px 14px; background: var(--surface); border: 1px solid var(--line-2); border-radius: 5px }
+.spec dt { font: 600 10.5px/1.9 var(--body); text-transform: uppercase; letter-spacing: .07em; color: var(--muted) }
+.spec dd { margin: 0; font-size: 13px; min-width: 0; overflow-wrap: anywhere }
+.spec dd .mono { font-size: 12.5px }
+details.sub summary { cursor: pointer; color: var(--ink-2); font-size: 12.5px }
+details.sub summary .faint { font-family: var(--mono); font-size: 11.5px }
+table.mini { width: auto; margin-top: 6px; font-size: 12px }
+table.mini td { padding: 2px 14px 2px 0; border: 0; background: none }
+table.mini tr:hover { background: none }
+@media (prefers-reduced-motion: no-preference) { .tree a, .chars a, .search li a { transition: background-color .12s } }
+</style>
+
+<header class="top"><div class="in">
+  <a class="brand" href="#"><span class="mk">MIMIC</span><span class="sub">H2H Browser</span></a>
+  <div class="search">
+    <input id="q" type="search" placeholder="Find a model" autocomplete="off" spellcheck="false" aria-label="Find a model">
+    <kbd>/</kbd>
+    <ul id="qres" hidden></ul>
+  </div>
+  <div class="built" id="built"></div>
+</div></header>
+<div class="wrap">
+  <nav class="rail" id="rail" aria-label="Characters and lineage"></nav>
+  <main id="main"></main>
+</div>
+
+<script>
+const DATA = /*DATA*/null;
+const CHARS = {fox:"Fox",falco:"Falco",marth:"Marth",sheik:"Sheik",puff:"Jigglypuff",cptfalcon:"Captain Falcon",luigi:"Luigi",
+  gameandwatch:"Mr. Game & Watch",ylink:"Young Link",bowser:"Bowser",mario:"Mario",dk:"Donkey Kong",doc:"Dr. Mario",ganondorf:"Ganondorf",
+  mewtwo:"Mewtwo",pikachu:"Pikachu",peach:"Peach",samus:"Samus",roy:"Roy",ness:"Ness",link:"Link",yoshi:"Yoshi",zelda:"Zelda",ics:"Ice Climbers"};
+const M = {}; DATA.models.forEach(m => M[m.n] = m);
+const MATCHES = DATA.matches;
+const byModel = {}; MATCHES.forEach(x => { (byModel[x.a] ||= []).push(x); (byModel[x.b] ||= []).push(x); });
+const COMPS = DATA.comps.map(c => ({...c, idx: Object.fromEntries(c.members.map((n, i) => [n, i]))}));
+const anchorOf = {}; // per-component user-chosen reference
+const charOf = n => M[n]?.char || n.split("-")[0];
+const cname = c => CHARS[c] || c;
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const enc = n => "m-" + n.replace(/\./g, "--");
+const dec = h => h.slice(2).replace(/--/g, ".");
+const sig = x => 1 / (1 + Math.exp(-x));
+const pct = (x, d = 1) => (100 * x).toFixed(d) + "%";
+const sgn = (x, d = 2) => { const v = x.toFixed(d); return (v.startsWith("-") ? "" : "+") + v; };
+const rate = (w, l) => w + l ? w / (w + l) : .5;
+const plural = (k, s) => `${k} ${s}${k === 1 ? "" : s.endsWith("ch") ? "es" : "s"}`;
+const tz = {timeZone: "America/Los_Angeles"};
+const fdate = s => s ? new Date(s).toLocaleString("en-US", {...tz, month: "short", day: "numeric", year: "numeric"}) : "";
+const fdt = s => s ? new Date(s).toLocaleString("en-US", {...tz, month: "short", day: "numeric", hour: "numeric", minute: "2-digit"}) : "";
+const wide = () => matchMedia("(min-width: 861px)").matches;
+
+// lineage parent: the run it was resumed from, else the note's "X resumed to/checkpoint", else the recorded parent
+DATA.models.forEach(m => {
+  let lp = m.resume;
+  if (!lp && m.note) { const w = m.note.split(/[\s,]/)[0]; if (M[w] && /resumed|checkpoint/.test(m.note)) lp = w; }
+  m.lp = lp && M[lp] ? lp : (m.parent && M[m.parent] ? m.parent : null);
+  m.games = (byModel[m.n] || []).reduce((s, x) => s + x.aw + x.bw + x.d, 0);
+});
+const kids = {}; DATA.models.forEach(m => m.lp && (kids[m.lp] ||= []).push(m.n));
+
+// ---------- names ----------
+// "fox-S-bc2-hf51k-s1.rl3-lr2e5-s1" -> prefix "fox-", base "S-bc2-hf51k-s1", rl "rl3-lr2e5-s1"
+function split(n) {
+  const c = charOf(n), i = n.indexOf(".");
+  const pre = n.startsWith(c + "-") ? c + "-" : "";
+  return {pre, base: i < 0 ? n.slice(pre.length) : n.slice(pre.length, i), rl: i < 0 ? "" : n.slice(i + 1)};
+}
+function nmInner(n, noPrefix) {
+  const {pre, base, rl} = split(n);
+  return (noPrefix || !pre ? "" : `<span class="p">${esc(pre)}</span>`) +
+    (rl ? `<span class="b">${esc(base)}.</span><b>${esc(rl)}</b>` : `<b>${esc(base)}</b>`);
+}
+function nm(n, link = true) {
+  return link ? `<a class="nm" href="#${enc(n)}">${nmInner(n)}</a>` : `<span class="nm">${nmInner(n)}</span>`;
+}
+function shortLabel(m) { // name relative to its lineage parent, for the tree and the lineage chain
+  const p = m.lp;
+  if (p && M[p].char !== m.char) return m.n;
+  if (p && m.n.startsWith(p)) return m.n.slice(p.length).replace(/^[.-]/, "") || m.n;
+  const sm = split(m.n);
+  if (p) { const sp = split(p); if (sp.base === sm.base && sm.rl) return sm.rl; }
+  return noPre(m.n);
+}
+const noPre = n => { const {base, rl} = split(n); return rl ? base + "." + rl : base; };
+function chips(m) {
+  if (!m) return "";
+  let s = "";
+  if (m.prod) s += `<span class="chip prod" title="HF fox-master">fox-master</span>`;
+  if (m.coach) s += `<span class="chip" title="The coach uses this model">coach</span>`;
+  if (m.status === "running") s += `<span class="chip run">training</span>`;
+  return s;
+}
+function dots(m) {
+  let s = "";
+  if (m.prod) s += `<span class="dot prod" title="fox-master"></span>`;
+  if (m.coach) s += `<span class="dot" title="coach"></span>`;
+  if (m.status === "running") s += `<span class="dot run" title="training"></span>`;
+  return s;
+}
+
+// ---------- stats ----------
+function wilson(w, n) {
+  if (!n) return [0, 1]; const z = 1.96, p = w / n, d = 1 + z * z / n, c = p + z * z / (2 * n), h = z * Math.sqrt(p * (1 - p) / n + z * z / (4 * n * n));
+  return [(c - h) / d, (c + h) / d];
+}
+function pval(w, n) { // two-sided normal approximation to the binomial
+  if (!n) return 1; const z = Math.abs(w - n / 2) / Math.sqrt(n / 4);
+  const t = 1 / (1 + 0.3275911 * z / Math.SQRT2), e = 1 - t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429)))) * Math.exp(-z * z / 2);
+  return Math.min(1, 1 - e);
+}
+// win % bar on a 0–100% track; blue/red only when the 95% interval clears 50%
+function bar(w, n, lo, hi, rr) {
+  const r = rr != null ? rr : n ? w / n : .5; [lo, hi] = lo == null ? wilson(w, n) : [lo, hi];
+  const cls = lo > .5 ? "up" : hi < .5 ? "dn" : "mid";
+  return `<span class="bar ${cls}" title="${pct(r)} (95% interval ${pct(lo)}–${pct(hi)})"><i style="left:${100 * lo}%;width:${100 * (hi - lo)}%"></i><b style="left:${100 * r}%"></b></span>`;
+}
+const wc = (barHTML, r, d = 1) => `<span class="wc"><span class="num">${pct(r, d)}</span>${barHTML}</span>`;
+const fp = p => p < 0.001 ? "<0.001" : p.toFixed(3);
+const rec = (w, l, d) => `<span class="w">${w}</span>–<span class="l">${l}</span>${d ? `<span class="dr">–${d}</span>` : ""}`;
+const fsm = sm => sm == null ? "" : sgn(sm);
+
+// ratings relative to a reference model in the same component
+function comp(n) { return M[n]?.comp == null ? null : COMPS[M[n].comp]; }
+function rel(n, ref) {
+  const c = comp(n); if (!c || comp(ref) !== c) return null;
+  const i = c.idx[n], j = c.idx[ref], k = c.members.length, C = c.cov;
+  const d = M[n].r - M[ref].r, v = C[i * k + i] + C[j * k + j] - 2 * C[i * k + j];
+  return {d, se: Math.sqrt(Math.max(v, 0))};
+}
+const refOf = c => anchorOf[COMPS.indexOf(c)] || c.anchor;
+function pairStats(list, a) { // pooled from a's side
+  let w = 0, l = 0, d = 0, smw = 0, g = 0;
+  list.forEach(x => { const f = x.a === a; w += f ? x.aw : x.bw; l += f ? x.bw : x.aw; d += x.d; if (x.sm != null) { smw += (f ? x.sm : -x.sm) * x.g; g += x.g } });
+  return {w, l, d, sm: g ? smw / g : null, n: list.length};
+}
+const between = (a, b) => (byModel[a] || []).filter(x => (x.a === a && x.b === b) || (x.a === b && x.b === a));
+
+// ---------- header + rail ----------
+const nGames = MATCHES.reduce((s, x) => s + x.g, 0);
+const charsWith = [...new Set(MATCHES.map(x => charOf(x.a)))];
+document.getElementById("built").textContent = `built ${fdt(DATA.generated)} PT`;
+
+function rail(char, sel) {
+  const counts = {}; MATCHES.forEach(x => counts[charOf(x.a)] = (counts[charOf(x.a)] || 0) + 1);
+  const order = Object.keys(counts).sort((a, b) => counts[b] - counts[a] || cname(a).localeCompare(cname(b)));
+  let h = `<div class="rail-sec"><div class="label">Characters · matches</div><div class="chars">` +
+    order.map(c => `<a href="#c-${c}" class="${c === char ? "on" : ""}" title="${esc(cname(c))}: ${plural(counts[c], "match")}"><span class="t">${esc(cname(c))}</span><span class="n">${counts[c]}</span></a>`).join("") + `</div></div>`;
+  if (char) {
+    const ms = DATA.models.filter(m => m.char === char);
+    const roots = ms.filter(m => !m.lp || M[m.lp].char !== char).sort((a, b) => b.games - a.games || a.n.localeCompare(b.n));
+    const cs = COMPS.filter(c => c.char === char);
+    const item = m => {
+      const c = comp(m.n), ref = c && refOf(c), r = ref ? rel(m.n, ref) : null;
+      const rt = m.n === ref ? "ref" : r ? sgn(r.d) : m.games ? "" : "–";
+      const ch = (kids[m.n] || []).map(k => M[k]).sort((a, b) => a.n.localeCompare(b.n));
+      return `<li><a href="#${enc(m.n)}" class="${m.n === sel ? "on" : ""} ${m.games ? "" : "dim"}" title="${esc(m.n)}"><span class="lb">${esc(shortLabel(m))}${dots(m)}</span>` +
+        `<span class="rt">${rt}</span></a>` + (ch.length ? `<ul>${ch.map(item).join("")}</ul>` : "") + `</li>`;
+    };
+    const refs = cs.map(refOf);
+    const refTxt = refs.length === 1 ? nm(refs[0], false) : refs.length ? "the reference in its group (marked ref)" : "–";
+    h += `<details class="r-tree" ${wide() ? "open" : ""}><summary><span class="label">${esc(cname(char))} lineage</span><span class="faint mono" style="font-size:11px">${plural(ms.length, "model")}</span></summary>
+      <p class="hint">Indented = trained from the model above. Numbers are ratings in logits vs ${refTxt}. <span class="dot prod"></span> fox-master <span class="dot"></span> coach <span class="dot run"></span> training</p>
+      <ul class="tree">${roots.map(item).join("")}</ul></details>`;
+  }
+  document.getElementById("rail").innerHTML = h;
+}
+
+// ---------- match tables ----------
+function matchRows(list, persp) { // persp: show from this model's side
+  return list.map(x => {
+    let a = x.a, b = x.b, aw = x.aw, bw = x.bw, lo = x.lo, hi = x.hi, sm = x.sm;
+    if (persp && x.b === persp) { [a, b, aw, bw] = [x.b, x.a, x.bw, x.aw]; [lo, hi] = [1 - x.hi, 1 - x.lo]; sm = sm == null ? null : -sm; }
+    return `<tr><td class="nc">${nm(a)}${chips(M[a])}</td><td class="nc">${nm(b)}${chips(M[b])}</td><td class="r num">${rec(aw, bw, x.d)}</td>` +
+      `<td>${wc(bar(aw, aw + bw, lo, hi), rate(aw, bw))}</td><td class="r num">${fp(x.p)}</td>` +
+      `<td class="r num">${fsm(sm)}</td><td class="num">${x.g} · s${x.seed}</td><td class="num">${fdt(x.fin)}</td></tr>`;
+  }).join("");
+}
+function matchTable(list, persp, id) {
+  if (!list.length) return `<div class="scroll"><p class="empty">No matches.</p></div>`;
+  return `<div class="scroll"><table id="${id}"><thead><tr><th>${persp ? "Model" : "Model A"}</th><th>${persp ? "Opponent" : "Model B"}</th><th class="r">W–L–D</th><th>A win % · 95% interval</th><th class="r">p</th><th class="r" title="Mean stock margin per game, A's side">Stocks</th><th>Games · seed</th><th class="sort" data-k="fin">Finished (PT) ↓</th></tr></thead><tbody>` +
+    matchRows(list, persp) + `</tbody></table></div>`;
+}
+const byFin = (a, b) => (b.fin || "").localeCompare(a.fin || "");
+const sh = (title, ct) => `<div class="sh"><h2>${title}</h2>${ct != null && ct !== "" ? `<span class="ct">${ct}</span>` : ""}</div>`;
+const stat = (k, v, s, cls = "") => `<div class="stat"><span class="label">${k}</span><span class="v ${cls}">${v}</span>${s ? `<span class="s">${s}</span>` : ""}</div>`;
+
+// ---------- views ----------
+function viewHome() {
+  rail(null);
+  const rows = charsWith.map(c => {
+    const ms = DATA.models.filter(m => m.char === c);
+    const ml = MATCHES.filter(x => charOf(x.a) === c);
+    const coach = ms.find(m => m.coach);
+    const cvb = coach && ml.filter(x => (x.a === coach.n && x.b === coach.parent) || (x.b === coach.n && x.a === coach.parent));
+    let cw = 0, cl = 0; (cvb || []).forEach(x => { if (x.a === coach.n) { cw += x.aw; cl += x.bw } else { cw += x.bw; cl += x.aw } });
+    const last = ml.map(x => x.fin).sort().pop();
+    return {c, models: ms.filter(m => m.games).length, n: ml.length, g: ml.reduce((s, x) => s + x.g, 0), coach, cw, cl, last};
+  }).sort((a, b) => b.n - a.n || cname(a.c).localeCompare(cname(b.c)));
+  const recent = [...MATCHES].sort(byFin).slice(0, 25);
+  document.getElementById("main").innerHTML = `
+  <section class="vhead"><div class="eyebrow">Native sim · same-character head-to-head</div><h1 class="vt">Head-to-head results</h1>
+    <div class="strip">${stat("Matches", MATCHES.length)}${stat("Games", nGames.toLocaleString())}${stat("Models played", Object.keys(byModel).length)}${stat("Characters", charsWith.length)}</div>
+    <p class="hint">Every match is two models of the same character in the native sim, so ratings are per character. Open a character for its rating ladder and win-rate matrix, or a model for its full record. Times are Pacific.</p></section>
+  <section>${sh("Characters", charsWith.length)}
+  <div class="scroll"><table><thead><tr><th>Character</th><th class="r">Models</th><th class="r">Matches</th><th class="r">Games</th><th>Coach model</th><th>Coach vs its BC parent</th><th>Last match (PT)</th></tr></thead><tbody>` +
+    rows.map(r => `<tr><td class="cn"><a href="#c-${r.c}">${esc(cname(r.c))}</a></td><td class="r num">${r.models}</td><td class="r num">${r.n}</td><td class="r num">${r.g.toLocaleString()}</td>` +
+      `<td class="nc">${r.coach ? nm(r.coach.n) : ""}</td><td>${r.cw + r.cl ? `<span class="wc"><span class="num">${rec(r.cw, r.cl)}</span>${bar(r.cw, r.cw + r.cl)}<span class="num">${pct(rate(r.cw, r.cl))}</span></span>` : ""}</td><td class="num">${fdt(r.last)}</td></tr>`).join("") +
+  `</tbody></table></div></section>
+  <section>${sh("Latest matches", `${recent.length} of ${MATCHES.length}`)}${matchTable(recent, null, "t-recent")}</section>`;
+}
+
+function ladderHTML(c, ref, highlight) {
+  const ci = COMPS.indexOf(c);
+  const rows = c.members.map(n => ({n, ...rel(n, ref)})).sort((a, b) => b.d - a.d);
+  let lo = Math.min(...rows.map(r => r.d - 1.96 * r.se)), hi = Math.max(...rows.map(r => r.d + 1.96 * r.se));
+  lo = Math.max(Math.floor(lo * 2) / 2, -6); hi = Math.min(Math.ceil(hi * 2) / 2, 6); if (hi - lo < 1) { lo -= .5; hi += .5 }
+  const X = v => 100 * (Math.min(Math.max(v, lo), hi) - lo) / (hi - lo);
+  const step = hi - lo > 6 ? 1 : .5, ticks = [];
+  for (let t = Math.ceil(lo / step) * step; t <= hi + 1e-9; t += step) ticks.push(+t.toFixed(2));
+  const tk = ticks.map(t => `<span class="tick ${t === 0 ? "z" : ""}" style="left:${X(t)}%"></span>`).join("");
+  const lab = ticks.length <= 9 ? ticks : ticks.filter(t => Number.isInteger(t)); // label every tick only when there is room
+  const axis = `<div class="axis">${lab.map(t => `<span style="left:${X(t)}%">${t > 0 ? "+" : ""}${t}</span>`).join("")}</div>`;
+  const axis2 = `<div class="axis">${lab.map(t => `<span style="left:${X(t)}%">${Math.round(100 * sig(t))}%</span>`).join("")}</div>`;
+  const cls = r => r.n === ref ? "ref" : r.d - 1.96 * r.se > 0 ? "up" : r.d + 1.96 * r.se < 0 ? "dn" : "mid";
+  const refline = `<div class="refline"><span class="who"><span class="label">Reference</span>${nm(ref)}${chips(M[ref])}` +
+    (anchorOf[ci] ? `<button class="ref" data-reset="${ci}">Reset to ${esc(noPre(c.anchor))}</button>` : "") + `</span>` +
+    `<span class="key"><i class="up"></i>interval above ref</span><span class="key"><i></i>overlaps ref</span><span class="key"><i class="dn"></i>below ref</span></div>`;
+  return refline + `<div class="scroll ladder"><table><thead><tr><th class="nc">#&nbsp; Model</th><th class="r">Games</th><th class="r">Rating ± 95%</th><th class="r">Win % vs ref</th><th class="trk"><div class="axl">Rating vs reference, logits</div>${axis}</th><th></th></tr></thead><tbody>` +
+    rows.map((r, i) => `<tr class="${r.n === ref ? "anchor" : ""} ${r.n === highlight ? "hl" : ""}"><td class="nc"><span class="rk">${i + 1}</span>${nm(r.n)}${chips(M[r.n])}</td>` +
+      `<td class="r num">${M[r.n].games}</td><td class="r num">${r.n === ref ? "0" : sgn(r.d) + " ± " + (1.96 * r.se).toFixed(2)}</td>` +
+      `<td class="r num">${r.n === ref ? "50%" : pct(sig(r.d), 0)}</td>` +
+      `<td class="trk"><div class="track ${cls(r)}">${tk}${r.n === ref ? "" : `<span class="ci" style="left:${X(r.d - 1.96 * r.se)}%;width:${X(r.d + 1.96 * r.se) - X(r.d - 1.96 * r.se)}%"></span>`}<span class="pt" style="left:${X(r.d)}%"></span></div></td>` +
+      `<td class="act">${r.n === ref ? "ref" : `<button class="ref" data-ref="${esc(r.n)}" title="Use as reference" aria-label="Use ${esc(r.n)} as reference">Use as ref</button>`}</td></tr>`).join("") +
+    `</tbody><tfoot><tr><td class="nc"></td><td></td><td></td><td></td><td class="trk">${axis2}<div class="axl">Expected win % vs reference</div></td><td></td></tr></tfoot></table></div>`;
+}
+
+const mxMix = r => Math.round(12 + 73 * Math.min(1, Math.abs(r - .5) / .4));
+const mxColor = r => `color-mix(in oklab, var(${r >= .5 ? "--win" : "--loss"}) ${mxMix(r)}%, var(--cell))`;
+function matrixHTML(c, ci) {
+  const order = [...c.members].sort((a, b) => M[b].r - M[a].r);
+  const pair = {}; c.members.forEach(n => (byModel[n] || []).forEach(x => { const o = x.a === n ? x.b : x.a; (pair[n + "|" + o] ||= []).push(x); }));
+  const legend = `<div class="mx-legend"><span>Row model's win %</span><span class="ramp">${[10, 25, 40, 50, 60, 75, 90].map(v => `<span class="${mxMix(v / 100) >= 74 ? "s" : ""}" style="background:${mxColor(v / 100)}">${v}</span>`).join("")}</span>` +
+    `<span><span class="sw self"></span>same model</span><span><span class="sw na"></span>not played</span></div>`;
+  let h = legend + `<div class="ro" id="ro-${ci}">Point at or focus a cell to see the pairing.</div><div class="scroll mx"><table class="matrix" data-ro="ro-${ci}"><thead><tr><th class="corner"></th>` +
+    order.map((n, j) => `<th class="ch" data-n="${esc(n)}" title="${esc(n)}">${j + 1}</th>`).join("") + `</tr></thead><tbody>`;
+  order.forEach((a, i) => {
+    h += `<tr data-n="${esc(a)}"><th class="rl" title="${esc(a)}"><div><span class="rk">${i + 1}</span>${nmInner(a, true)}</div></th>`;
+    order.forEach((b, j) => {
+      if (a === b) { h += `<td class="self" data-c="${j}"><span></span></td>`; return; }
+      const L = pair[a + "|" + b];
+      if (!L) { h += `<td class="na" data-c="${j}"><span></span></td>`; return; }
+      const s = pairStats(L, a), r = rate(s.w, s.l);
+      const txt = `${s.w}–${s.l}${s.d ? "–" + s.d : ""} (${pct(r)}) over ${plural(s.n, "match")}`;
+      h += `<td data-c="${j}"><a href="#${enc(a)}" data-opp="${esc(b)}" data-rec="${esc(txt)}" class="${mxMix(r) >= 74 ? "s" : ""}" style="background:${mxColor(r)}" aria-label="${esc(a)} vs ${esc(b)}: ${esc(txt)}">${Math.round(100 * r)}</a></td>`;
+    });
+    h += `</tr>`;
+  });
+  return h + `</tbody></table></div>`;
+}
+
+function viewChar(char) {
+  rail(char);
+  const cs = COMPS.filter(c => c.char === char);
+  const ml = MATCHES.filter(x => charOf(x.a) === char).sort(byFin);
+  const noMatch = DATA.models.filter(m => m.char === char && !m.games);
+  let h = `<section class="vhead"><div class="eyebrow">Character</div><h1 class="vt">${esc(cname(char))}</h1>
+    <div class="strip">${stat("Models played", new Set(ml.flatMap(x => [x.a, x.b])).size)}${stat("Matches", ml.length)}${stat("Games", ml.reduce((s, x) => s + x.g, 0).toLocaleString())}${cs.length > 1 ? stat("Rating groups", cs.length) : ""}</div></section>`;
+  cs.forEach((c, k) => {
+    const ci = COMPS.indexOf(c), ref = refOf(c), grp = cs.length > 1 ? `group ${k + 1} of ${cs.length} · ` : "";
+    h += `<section data-comp="${ci}">${sh("Ratings", `${grp}${plural(c.members.length, "model")}`)}
+      <p class="hint">Bradley-Terry fit over every match in this group, draws dropped, repeat matches pooled. Ratings are logits relative to the reference: +1.0 means an expected 73% win rate against it. Models that never met are compared through common opponents. Bars are 95% intervals.${cs.length > 1 ? " Groups never played each other, so their ratings aren't comparable." : ""}</p>
+      ${ladderHTML(c, ref)}</section>`;
+    if (c.members.length > 2) h += `<section>${sh("Win-rate matrix", `${cs.length > 1 ? `group ${k + 1} · ` : ""}${c.members.length} × ${c.members.length}`)}<p class="hint">Row model's pooled win % against the column model, both ordered by rating. Select a cell to open the row model with that opponent highlighted.</p>${matrixHTML(c, ci)}</section>`;
+  });
+  h += `<section>${sh("Matches", ml.length)}${matchTable(ml, null, "t-char")}</section>`;
+  if (noMatch.length) h += `<section>${sh("Runs without matches", noMatch.length)}<div class="scroll"><table><thead><tr><th>Model</th><th>Status</th><th>Recipe</th><th>Started (PT)</th></tr></thead><tbody>` +
+    noMatch.map(m => `<tr><td class="nc">${nm(m.n)}${chips(m)}</td><td>${esc(m.status)}</td><td class="mono" style="font-size:12.5px">${esc(m.recipe)}</td><td class="num">${fdt(m.started)}</td></tr>`).join("") + `</tbody></table></div></section>`;
+  document.getElementById("main").innerHTML = h;
+}
+
+function viewModel(n, opp) {
+  const m = M[n];
+  if (!m) { document.getElementById("main").innerHTML = `<section class="vhead"><div class="eyebrow">Model</div><p class="empty" style="padding:0">No model named <span class="mono">${esc(n)}</span>. Try the search box.</p></section>`; rail(null); return; }
+  rail(m.char, n);
+  const list = (byModel[n] || []).slice().sort(byFin);
+  const opps = {}; list.forEach(x => (opps[x.a === n ? x.b : x.a] ||= []).push(x));
+  const c = comp(n), ref = c && refOf(c), rr = c && rel(n, ref);
+  const lin = []; for (let p = m.lp; p; p = M[p]?.lp) lin.unshift(p);
+  const ch = (kids[n] || []).slice().sort();
+  const fact = (k, v) => v ? `<dt>${k}</dt><dd>${v}</dd>` : "";
+  const rtOf = x => { const r = ref && rel(x, ref); return x === ref ? "ref" : r ? sgn(r.d) : ""; };
+  const stage = m.stage === "bc" ? "BC model" : m.stage === "rl" ? "RL model" : "model";
+  // record against its lineage parent, else its BC parent
+  const pr = [[m.lp, "Against parent"], [m.parent, "Against BC parent"]].find(([p]) => p && opps[p]);
+  const prs = pr && pairStats(opps[pr[0]], n);
+
+  let h = `<section class="vhead"><div class="eyebrow"><a href="#c-${m.char}">${esc(cname(m.char))}</a> · ${stage}${m.size ? " · size " + m.size : ""}</div>
+    <h1 class="mt">${nmInner(n)}${chips(m)}</h1>
+    <div class="strip">
+      ${rr ? stat(n === ref ? "Rating" : "Rating vs reference", n === ref ? "0" : sgn(rr.d), n === ref ? "this model is the reference" : `± ${(1.96 * rr.se).toFixed(2)} · ${pct(sig(rr.d), 0)} expected vs ${esc(noPre(ref))}`) : ""}
+      ${prs ? stat(pr[1], `<span class="num" style="font-size:inherit">${rec(prs.w, prs.l, prs.d)}</span>`, `${pct(rate(prs.w, prs.l))} · p ${fp(pval(prs.w, prs.w + prs.l))} · ${plural(prs.n, "match")}`, "sm") : ""}
+      ${stat("Matches", list.length)}${stat("Games", m.games.toLocaleString())}${stat("Opponents", Object.keys(opps).length)}
+    </div></section>`;
+
+  const chain = [...lin, n].map(p => {
+    const pm = M[p], st = pm.stage === "bc" ? "BC" : pm.stage === "rl" ? "RL" : "";
+    const meta = [st, pm.recipe, rtOf(p)].filter(Boolean).join(" · ");
+    return `<li class="${p === n ? "me" : ""}">${p === n ? nm(p, false) : nm(p)}<span class="meta">${esc(meta)}</span></li>`;
+  }).join("");
+  const kidList = ch.map(k => {
+    const L = opps[k], s = L && pairStats(L, k);
+    const meta = [s ? `${s.w}–${s.l} vs this` : "", rtOf(k)].filter(Boolean).join(" · ");
+    return `<li>${nm(k)}${chips(M[k])}<span class="meta">${esc(meta)}</span></li>`;
+  }).join("");
+  h += `<section><div class="mgrid">
+    <div class="block"><span class="label">Lineage</span><ol class="chain">${chain}</ol>
+      ${ch.length ? `<span class="label" style="margin-top:10px">Trained from it · ${ch.length}</span><ul class="kids">${kidList}</ul>` : ""}</div>
+    <div class="block"><span class="label">Run</span><dl class="spec">
+      ${fact("Recipe", m.recipe ? `<span class="mono">${esc(m.recipe)}</span>${m.tag ? ` · tag <span class="mono">${esc(m.tag)}</span>` : ""}` : "")}
+      ${fact("Overrides", m.ov && m.ov.length ? `<span class="mono">${m.ov.map(esc).join(", ")}</span>` : "")}
+      ${fact("Parent", m.parent ? nm(m.parent) : "")}
+      ${fact("Resumed from", m.resume ? nm(m.resume) : "")}
+      ${fact("Seed", m.seed != null ? `<span class="mono">${m.seed}</span>` : "")}
+      ${fact("Status", esc(m.status))}
+      ${fact("Started", m.started ? `<span class="mono">${fdt(m.started)} PT</span>` : "")}
+      ${fact("Finished", m.finished ? `<span class="mono">${fdt(m.finished)} PT</span>` : "")}
+      ${fact("Wall clock", m.wall ? `<span class="mono">${(+m.wall).toFixed(1)} min</span>` : "")}
+      ${fact("Host", m.host ? `<span class="mono">${esc(m.host)}</span>` : "")}
+      ${fact("Reference", ref && n !== ref ? nm(ref) : "")}
+      ${fact("Note", esc(m.note))}
+    </dl></div></div></section>`;
+
+  const ol = Object.entries(opps).map(([o, L]) => ({o, L, ...pairStats(L, n)})).sort((a, b) => rate(b.w, b.l) - rate(a.w, a.l));
+  const relTo = o => o === m.lp || o === m.parent ? `<span class="rel">parent</span>` : M[o]?.lp === n ? `<span class="rel">child</span>` : "";
+  h += `<section>${sh("Opponents", ol.length)}<p class="hint">Pooled over every match against each opponent, from this model's side. Expand a row's match count for the individual matches.</p>`;
+  h += ol.length ? `<div class="scroll"><table><thead><tr><th>Opponent</th><th class="r">W–L–D</th><th>Win % · 95% interval</th><th class="r">p</th><th class="r" title="Mean stock margin per game, this model's side">Stocks</th><th>Matches</th></tr></thead><tbody>` +
+    ol.map(r => `<tr class="${r.o === opp ? "hl" : ""}" id="o-${enc(r.o)}"><td class="nc">${nm(r.o)}${chips(M[r.o])}${relTo(r.o)}</td><td class="r num">${rec(r.w, r.l, r.d)}</td><td>${wc(bar(r.w, r.w + r.l), rate(r.w, r.l))}</td>` +
+      `<td class="r num">${fp(pval(r.w, r.w + r.l))}</td><td class="r num">${fsm(r.sm)}</td>` +
+      `<td><details class="sub"><summary>${plural(r.n, "match")} <span class="faint">${r.L.map(x => x.g + "g s" + x.seed).join(", ")}</span></summary><table class="mini"><tbody>` +
+      r.L.map(x => { const f = x.a === n, w = f ? x.aw : x.bw, l = f ? x.bw : x.aw, sm = x.sm == null ? null : f ? x.sm : -x.sm;
+        return `<tr><td class="num">${fdt(x.fin)}</td><td class="num">${x.g}g · s${x.seed}</td><td class="num">${rec(w, l, x.d)}</td><td class="num">${pct(rate(w, l))}</td><td class="num">p ${fp(x.p)}</td><td class="num">${sm == null ? "" : sgn(sm) + " stocks"}</td></tr>`; }).join("") +
+      `</tbody></table></details></td></tr>`).join("") +
+    `</tbody></table></div>` : `<div class="scroll"><p class="empty">This model hasn't played any matches yet.</p></div>`;
+  h += `</section>`;
+  if (c && c.members.length > 2) {
+    const played = new Set(Object.keys(opps));
+    const est = c.members.filter(o => o !== n && !played.has(o)).map(o => ({o, ...rel(n, o)})).sort((a, b) => b.d - a.d);
+    if (est.length) h += `<section>${sh("Expected against models it hasn't played", est.length)}<p class="hint">From the ratings, through common opponents. These are estimates, not results.</p><div class="scroll"><table><thead><tr><th>Opponent</th><th class="r">Rating gap ± 95%</th><th>Expected win % · 95% interval</th></tr></thead><tbody>` +
+      est.map(r => `<tr><td class="nc">${nm(r.o)}${chips(M[r.o])}</td><td class="r num">${sgn(r.d)} ± ${(1.96 * r.se).toFixed(2)}</td><td>${wc(bar(0, 0, sig(r.d - 1.96 * r.se), sig(r.d + 1.96 * r.se), sig(r.d)), sig(r.d), 0)}</td></tr>`).join("") +
+      `</tbody></table></div></section>`;
+    h += `<section data-comp="${COMPS.indexOf(c)}">${sh(`${esc(cname(m.char))} ratings`, plural(c.members.length, "model"))}${ladderHTML(c, ref, n)}</section>`;
+  }
+  document.getElementById("main").innerHTML = h;
+}
+
+// ---------- routing + events ----------
+let pendingOpp = null;
+function render(opp) {
+  const h = decodeURIComponent(location.hash.slice(1));
+  if (h.startsWith("c-")) viewChar(h.slice(2));
+  else if (h.startsWith("m-")) viewModel(dec(h), opp);
+  else viewHome();
+}
+function route() {
+  const opp = pendingOpp; pendingOpp = null;
+  render(opp);
+  const row = opp && document.getElementById("o-" + enc(opp));
+  if (row) row.scrollIntoView({block: "center"}); else window.scrollTo(0, 0);
+}
+addEventListener("hashchange", route);
+document.addEventListener("click", e => {
+  const b = e.target.closest("button.ref");
+  if (b) {
+    if (b.dataset.reset != null) delete anchorOf[b.dataset.reset];
+    else { const c = comp(b.dataset.ref); anchorOf[COMPS.indexOf(c)] = b.dataset.ref; }
+    const y = scrollY; render(); scrollTo(0, y); return;
+  }
+  const a = e.target.closest("a[data-opp]");
+  if (a) { pendingOpp = a.dataset.opp; if (a.getAttribute("href") === location.hash) { e.preventDefault(); route(); } }
+  const th = e.target.closest("th.sort");
+  if (th) { const tb = th.closest("table").tBodies[0]; [...tb.rows].reverse().forEach(r => tb.appendChild(r)); th.textContent = th.textContent.endsWith("↓") ? th.textContent.replace("↓", "↑") : th.textContent.replace("↑", "↓"); }
+});
+
+// matrix crosshair + readout
+let mxMarked = [];
+function mxPoint(e) {
+  const cell = e.target.closest?.(".matrix td");
+  mxMarked.forEach(el => el.classList.remove("x")); mxMarked = [];
+  if (!cell) return;
+  const tbl = cell.closest("table"), tr = cell.parentElement, j = +cell.dataset.c;
+  const colTh = tbl.tHead.rows[0].cells[j + 1], rowTh = tr.cells[0];
+  mxMarked = [colTh, rowTh]; mxMarked.forEach(el => el.classList.add("x"));
+  const a = tr.dataset.n, b = colTh.dataset.n, ro = document.getElementById(tbl.dataset.ro);
+  if (!ro || !a || !b) return;
+  const link = cell.querySelector("a");
+  let tail;
+  if (a === b) tail = "same model";
+  else if (link) tail = `<span class="num">${esc(link.dataset.rec)}</span>`;
+  else { const r = rel(a, b); tail = `not played${r ? ` · expected ${pct(sig(r.d), 0)} from ratings` : ""}`; }
+  ro.innerHTML = a === b ? `${nm(a, false)}<span>${tail}</span>` : `${nm(a, false)}<span>vs</span>${nm(b, false)}<span>· ${tail}</span>`;
+}
+document.addEventListener("mouseover", mxPoint);
+document.addEventListener("focusin", mxPoint);
+
+// search
+const q = document.getElementById("q"), qres = document.getElementById("qres");
+let hits = [], sel = 0;
+function showHits() {
+  const s = q.value.trim().toLowerCase();
+  if (!s) { qres.hidden = true; hits = []; return; }
+  const terms = s.split(/\s+/);
+  hits = DATA.models.filter(m => terms.every(t => m.n.toLowerCase().includes(t) || cname(m.char).toLowerCase().includes(t)))
+    .sort((a, b) => b.games - a.games).slice(0, 30);
+  sel = 0;
+  qres.innerHTML = hits.length ? hits.map((m, i) => `<li><a href="#${enc(m.n)}" class="${i === sel ? "on" : ""}"><span class="nm">${nmInner(m.n)}${chips(m)}</span><span class="meta">${esc(cname(m.char))} · ${m.games ? m.games.toLocaleString() + " games" : "no matches"}</span></a></li>`).join("") : `<li class="none">No model matches.</li>`;
+  qres.hidden = false;
+}
+q.addEventListener("input", showHits);
+q.addEventListener("keydown", e => {
+  if ((e.key === "ArrowDown" || e.key === "ArrowUp") && hits.length) {
+    e.preventDefault(); sel = (sel + (e.key === "ArrowDown" ? 1 : -1) + hits.length) % hits.length;
+    [...qres.querySelectorAll("a")].forEach((a, i) => { a.classList.toggle("on", i === sel); if (i === sel) a.scrollIntoView({block: "nearest"}); });
+  }
+  if (e.key === "Enter" && hits[sel]) { location.hash = enc(hits[sel].n); q.value = ""; qres.hidden = true; q.blur(); }
+  if (e.key === "Escape") { qres.hidden = true; q.blur(); }
+});
+qres.addEventListener("click", () => { q.value = ""; qres.hidden = true; });
+document.addEventListener("click", e => { if (!e.target.closest(".search")) qres.hidden = true; });
+document.addEventListener("keydown", e => { if (e.key === "/" && document.activeElement !== q) { e.preventDefault(); q.focus(); } });
+route();
+</script>

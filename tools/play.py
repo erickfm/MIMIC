@@ -43,6 +43,7 @@ OpenGL on Linux); Vulkan tends to artifact on this box.
 from __future__ import annotations
 
 import argparse
+import configparser
 import json
 import logging
 import random
@@ -110,6 +111,17 @@ def _make_ctx(ctx_base, cfg):
         }
         ctx["n_combos"] = 5
     return ctx
+
+
+def _jukebox_off(console):
+    """Turn Slippi Jukebox off in the Dolphin.ini that Console() has just written. A fresh Dolphin home has
+    it on: a second music stream next to the game's own audio. Keeps everything libmelee set in the file."""
+    ini_path = Path(console.dolphin_home_path) / "Config" / "Dolphin.ini"
+    ini = configparser.ConfigParser()
+    ini.read(ini_path)
+    ini.set("Core", "SlippiJukeboxEnabled", "False")
+    with open(ini_path, "w") as f:
+        ini.write(f)
 
 
 def _safe_stop(console):
@@ -226,6 +238,7 @@ def run(
         save_replays=True, replay_dir=str(replay_dir),
         slippi_port=slippi_port,
     )
+    _jukebox_off(console)
     ctrl_pa = melee.Controller(console=console, port=port_a,
                                type=melee.ControllerType.STANDARD)
     ctrl_pb = melee.Controller(console=console, port=port_b,
