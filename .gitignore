@@ -240,3 +240,8 @@ runs/*/*
 !runs/*/eval/
 runs/*/eval/*
 !runs/*/eval/*.result.json
+
+# queue logs and state next to the run dirs (the queue scripts themselves are tracked)
+runs/*.out
+runs/*.nohup
+runs/*_queue.json
