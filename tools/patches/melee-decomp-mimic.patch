@@ -1,7 +1,12 @@
-MIMIC hook in the decomp's scene loop (doldecomp/melee as pinned by melee-unlocked):
---no-render skips the render pass (see rlvr/sim/melee_sim.py for when that is exact).
-Applied inside sourceport/extern/melee by tools/build_native_sim.sh, after melee-unlocked's
-own prepare_native_sources.py.
+MIMIC changes to the decomp (doldecomp/melee as pinned by melee-unlocked):
+- a hook in the scene loop: --no-render skips the render pass (see rlvr/sim/melee_sim.py for when
+  that is exact);
+- ftdata.c: two costume loads ended lbArchive_80017040's variadic symbol list with an int 0 as its
+  5th argument. Windows x64 passes that on the stack as 32 bits under a 64-bit slot, so the list's
+  end read as a garbage pointer and the Windows build crashed loading those costumes. NULL (0LL in
+  this tree) fills the slot. Linux passes it in a register, zero-extended, so nothing changes there.
+Applied inside sourceport/extern/melee by tools/build_native_sim.sh (and
+tools/build_native_sim_windows.ps1), after melee-unlocked's own prepare_native_sources.py.
 
 --- a/src/melee/gm/gmscene.c
 +++ b/src/melee/gm/gmscene.c
@@ -35,3 +40,23 @@ own prepare_native_sources.py.
          mu_hud_report();   /* player tags, damage and stocks for the host's overlays */
  #endif
          if (temp_r25->unk_4 != -2U) {
+--- a/src/melee/ft/ftdata.c
++++ b/src/melee/ft/ftdata.c
+@@ -1643,7 +1643,7 @@
+             lbArchive_80017040(
+                 &temp_r5->x14_archive,
+                 ftData_803C2360[kind][costume_id].dat_filename, temp_r5,
+-                ftData_803C2360[kind][costume_id].joint_name, 0,
++                ftData_803C2360[kind][costume_id].joint_name, NULL,
+                 ftData_803C2360[kind][costume_id].matanim_joint_name);
+             CostumeListsForeachCharacter[kind].costume_list[costume_id].x4 =
+                 NULL;
+@@ -1666,7 +1666,7 @@
+             lbArchive_80017040(
+                 &temp_r5->x14_archive,
+                 ftData_803C2360[kind][costume_id].dat_filename, temp_r5,
+-                ftData_803C2360[kind][costume_id].joint_name, 0,
++                ftData_803C2360[kind][costume_id].joint_name, NULL,
+                 ftData_803C2360[kind][costume_id].matanim_joint_name);
+             CostumeListsForeachCharacter[kind].costume_list[costume_id].x4 =
+                 NULL;

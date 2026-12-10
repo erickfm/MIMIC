@@ -6,7 +6,7 @@ REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 SRC="$REPO/sim/melee-unlocked"
 PATCH="$REPO/tools/patches/melee-unlocked-mimic.patch"
 OUT="${1:-$PATCH}"
-NEW="port/linux/replay_host.cpp port/linux/replay_host.h"
+NEW="port/linux/replay_host.cpp port/linux/replay_host.h port/linux/win_compat.h port/linux/win_utf8.rc"
 tmp=$(mktemp)
 sed -n '1,/^diff --git/p' "$PATCH" | sed '$d' > "$tmp"
 {

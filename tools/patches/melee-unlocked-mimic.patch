@@ -2,44 +2,189 @@ MIMIC changes to Melee Unlocked (Linux native host + game shim):
   --replay / --replay-dump: Slippi replay playback for fidelity checks (tools/sim_replay_check.py)
   --env-template / --env-fds / --env-seed / --env-online-rng: live-match RL env mode (rlvr/sim/melee_sim.py)
   --no-audio / --no-render: skip audio mixing / the render pass (speed; see melee_sim.py)
+  Windows: the same headless host (port/linux) builds with MinGW-w64 GCC (port/linux/win_compat.h,
+  win_utf8.rc; tools/build_native_sim_windows.ps1); the env stream may run over stdin/stdout
 
 Applies to Hero88go/melee-unlocked at the commit in tools/patches/melee-unlocked-commit.txt.
 Partly ported from that project's port/app/source_host.cpp, so this patch is a derived work of
 Melee Unlocked and is licensed GPL-3.0-or-later (see that project's LICENSE). It contains no
-decompiled game code. Applied by tools/build_native_sim.sh.
+decompiled game code. Applied by tools/build_native_sim.sh (Linux) and tools/build_native_sim_windows.ps1.
 
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 23accf8..de974f2 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -3,8 +3,9 @@ project(MeleeUnlocked LANGUAGES CXX)
+ 
+ option(MELEE_BUILD_NATIVE_LINUX "Build the native Linux Source Port (ELF host and game)" OFF)
+ if(MELEE_BUILD_NATIVE_LINUX)
+-  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+-    message(FATAL_ERROR "MELEE_BUILD_NATIVE_LINUX requires a 64-bit Linux toolchain")
++  # MIMIC: also a MinGW-w64 GCC Windows build of the same headless host (port/linux/win_compat.h).
++  if(NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR (WIN32 AND MINGW)) OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
++    message(FATAL_ERROR "MELEE_BUILD_NATIVE_LINUX requires a 64-bit Linux or MinGW-w64 toolchain")
+   endif()
+   enable_testing()
+   add_subdirectory(port/linux)
 diff --git a/port/linux/CMakeLists.txt b/port/linux/CMakeLists.txt
-index 98f2225..2c72bb8 100644
+index 98f2225..8506050 100644
 --- a/port/linux/CMakeLists.txt
 +++ b/port/linux/CMakeLists.txt
-@@ -16,12 +16,12 @@ if(NOT MELEE_LINUX_GAME_LIBRARY)
+@@ -2,9 +2,15 @@
+ cmake_minimum_required(VERSION 3.25)
+ find_package(Python3 COMPONENTS Interpreter REQUIRED)
+ find_package(Threads REQUIRED)
+-find_package(PkgConfig REQUIRED)
+-pkg_check_modules(LIBUSB REQUIRED IMPORTED_TARGET libusb-1.0)
++if(NOT WIN32)
++  find_package(PkgConfig REQUIRED)
++  pkg_check_modules(LIBUSB REQUIRED IMPORTED_TARGET libusb-1.0)
++endif()
+ option(MELEE_LINUX_GRAPHICS "Build SDL2/OpenGL graphics and ordinary gamepad support" ON)
++# MIMIC: on Windows (MinGW-w64 GCC) only the headless host builds: no USB adapter, no graphics.
++if(WIN32 AND MELEE_LINUX_GRAPHICS)
++  message(FATAL_ERROR "the Windows build of port/linux is headless only: -DMELEE_LINUX_GRAPHICS=OFF")
++endif()
+ set(MELEE_LINUX_GAME_LIBRARY "" CACHE FILEPATH "Use an already built native melee_game.so")
+ # The game library's instruction set (the same cache entry sourceport/game reads). The host is built
+ # for plain x86-64 so it can say a CPU lacks it instead of the game dying on its first AVX2 op.
+@@ -16,16 +22,28 @@ if(NOT MELEE_LINUX_GAME_LIBRARY)
  endif()
  
  file(STRINGS "${PROJECT_SOURCE_DIR}/VERSION" MELEE_LINUX_VERSION LIMIT_COUNT 1)
 -add_executable(melee_linux main.cpp host_services.cpp input_script.cpp gc_adapter.cpp "${PROJECT_SOURCE_DIR}/port/runtime/hle/ax_ucode.cpp")
-+add_executable(melee_linux main.cpp host_services.cpp input_script.cpp gc_adapter.cpp replay_host.cpp "${PROJECT_SOURCE_DIR}/port/third_party/slippilib/SlippiGame.cpp" "${PROJECT_SOURCE_DIR}/port/runtime/hle/ax_ucode.cpp")
++add_executable(melee_linux main.cpp host_services.cpp input_script.cpp replay_host.cpp "${PROJECT_SOURCE_DIR}/port/third_party/slippilib/SlippiGame.cpp" "${PROJECT_SOURCE_DIR}/port/runtime/hle/ax_ucode.cpp")
  target_compile_features(melee_linux PRIVATE cxx_std_17)
- target_compile_definitions(melee_linux PRIVATE MELEE_PORT_VERSION="${MELEE_LINUX_VERSION}" MELEE_LINUX_USB MELEE_NO_SLIPPI
+-target_compile_definitions(melee_linux PRIVATE MELEE_PORT_VERSION="${MELEE_LINUX_VERSION}" MELEE_LINUX_USB MELEE_NO_SLIPPI
++target_compile_definitions(melee_linux PRIVATE MELEE_PORT_VERSION="${MELEE_LINUX_VERSION}" MELEE_NO_SLIPPI
    MELEE_LINUX_CPU_BASELINE="${MELEE_CPU_BASELINE}")
  target_compile_options(melee_linux PRIVATE -Wall -Wextra -fno-strict-aliasing -ffp-contract=on)
 -target_include_directories(melee_linux PRIVATE . ../runtime/abi ../runtime/hle ../runtime/host ../runtime/ppc ../runtime/gx "${PROJECT_SOURCE_DIR}/native")
+-target_link_libraries(melee_linux PRIVATE Threads::Threads ${CMAKE_DL_LIBS} m PkgConfig::LIBUSB)
+-# Keep the host PIE well away from the fixed console RAM and game image.
+-set_target_properties(melee_linux PROPERTIES POSITION_INDEPENDENT_CODE ON)
+-target_link_options(melee_linux PRIVATE -pie)
 +target_include_directories(melee_linux PRIVATE . ../runtime/abi ../runtime/hle ../runtime/host ../runtime/ppc ../runtime/gx "${PROJECT_SOURCE_DIR}/native" "${PROJECT_SOURCE_DIR}/port/third_party")
- target_link_libraries(melee_linux PRIVATE Threads::Threads ${CMAKE_DL_LIBS} m PkgConfig::LIBUSB)
- # Keep the host PIE well away from the fixed console RAM and game image.
- set_target_properties(melee_linux PROPERTIES POSITION_INDEPENDENT_CODE ON)
++if(WIN32)
++  # UTF-8 command line and file names (the manifest port/app uses); no runtime DLLs beside the exe.
++  enable_language(RC)
++  target_sources(melee_linux PRIVATE win_utf8.rc)
++  target_link_libraries(melee_linux PRIVATE Threads::Threads)
++  target_link_options(melee_linux PRIVATE -static)
++  set(MELEE_GAME_LIBRARY_NAME melee_game.dll)
++else()
++  target_sources(melee_linux PRIVATE gc_adapter.cpp)
++  target_compile_definitions(melee_linux PRIVATE MELEE_LINUX_USB)
++  target_link_libraries(melee_linux PRIVATE Threads::Threads ${CMAKE_DL_LIBS} m PkgConfig::LIBUSB)
++  # Keep the host PIE well away from the fixed console RAM and game image.
++  set_target_properties(melee_linux PROPERTIES POSITION_INDEPENDENT_CODE ON)
++  target_link_options(melee_linux PRIVATE -pie)
++  set(MELEE_GAME_LIBRARY_NAME melee_game.so)
++endif()
+ 
+ if(MELEE_LINUX_GRAPHICS)
+   find_package(SDL2 REQUIRED)
+@@ -70,21 +88,23 @@ add_custom_command(TARGET melee_linux POST_BUILD
+ if(TARGET melee_game)
+   add_dependencies(melee_linux melee_game)
+   add_custom_command(TARGET melee_linux POST_BUILD
+-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:melee_game>" "$<TARGET_FILE_DIR:melee_linux>/melee_game.so"
++    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:melee_game>" "$<TARGET_FILE_DIR:melee_linux>/${MELEE_GAME_LIBRARY_NAME}"
+     VERBATIM)
+ elseif(MELEE_LINUX_GAME_LIBRARY AND EXISTS "${MELEE_LINUX_GAME_LIBRARY}")
+   add_custom_command(TARGET melee_linux POST_BUILD
+-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${MELEE_LINUX_GAME_LIBRARY}" "$<TARGET_FILE_DIR:melee_linux>/melee_game.so"
++    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${MELEE_LINUX_GAME_LIBRARY}" "$<TARGET_FILE_DIR:melee_linux>/${MELEE_GAME_LIBRARY_NAME}"
+     VERBATIM)
+ endif()
+ add_test(NAME linux_host_version COMMAND melee_linux --version)
+ add_test(NAME linux_host_memory COMMAND melee_linux --memory-self-test)
+ add_test(NAME linux_host_services COMMAND melee_linux --host-self-test "${CMAKE_CURRENT_BINARY_DIR}/service-check")
++if(NOT WIN32)
+ add_executable(linux_gc_adapter_test tests/gc_adapter_test.cpp)
+ target_compile_features(linux_gc_adapter_test PRIVATE cxx_std_17)
+ target_include_directories(linux_gc_adapter_test PRIVATE ../runtime/abi)
+ target_link_libraries(linux_gc_adapter_test PRIVATE PkgConfig::LIBUSB Threads::Threads)
+ add_test(NAME linux_gc_adapter_decode COMMAND linux_gc_adapter_test)
++endif()
+ add_executable(linux_input_script_test tests/input_script_test.cpp input_script.cpp)
+ target_compile_features(linux_input_script_test PRIVATE cxx_std_17)
+ target_include_directories(linux_input_script_test PRIVATE . ../runtime/abi)
 diff --git a/port/linux/host_services.cpp b/port/linux/host_services.cpp
-index 26670fc..ca94352 100644
+index 26670fc..a992472 100644
 --- a/port/linux/host_services.cpp
 +++ b/port/linux/host_services.cpp
-@@ -12,6 +12,7 @@
- #endif
+@@ -13,6 +13,10 @@
  #ifdef MELEE_LINUX_USB
  #include "gc_adapter.h"
-+#include "replay_host.h"
  #endif
++#include "replay_host.h"
++#ifdef _WIN32
++#include "win_compat.h"   // MIMIC: MinGW-w64 Windows build
++#endif
  
  #include <algorithm>
-@@ -277,6 +278,7 @@ void pump_events() {
+ #include <array>
+@@ -25,18 +29,26 @@
+ #include <cstring>
+ #include <ctime>
+ #include <deque>
++#ifndef _WIN32
+ #include <dlfcn.h>
+ #include <elf.h>
++#endif
+ #include <fcntl.h>
+ #include <filesystem>
+ #include <limits>
++#ifndef _WIN32
+ #include <link.h>
++#endif
+ #include <memory>
+ #include <stdexcept>
++#ifndef _WIN32
+ #include <sys/mman.h>
++#endif
+ #include <sys/stat.h>
+ #include <thread>
++#ifndef _WIN32
+ #include <unistd.h>
++#endif
+ #include <unordered_map>
+ #ifdef MELEE_LINUX_SDL
+ #include <SDL.h>
+@@ -125,7 +137,11 @@ bool read_disc(uint64_t offset, void* out, size_t bytes) {
+   auto* dst = static_cast<uint8_t*>(out);
+   size_t read = 0;
+   while (read < bytes) {
++#ifdef _WIN32
++    const long long n = mu_win::pread(disc_fd, dst + read, bytes - read, offset + read);
++#else
+     const ssize_t n = pread(disc_fd, dst + read, bytes - read, static_cast<off_t>(offset + read));
++#endif
+     if (n < 0 && errno == EINTR) continue;
+     if (n <= 0) return false;
+     read += static_cast<size_t>(n);
+@@ -165,11 +181,19 @@ std::array<uint8_t, 20> sha1(const std::vector<uint8_t>& input) {
+ }
+ 
+ bool load_disc(std::string* error) {
++#ifdef _WIN32
++  disc_fd = _open(cfg.iso_path.c_str(), _O_RDONLY | _O_BINARY);
++  if (disc_fd < 0) return fail(error, "cannot open ISO: " + std::string(std::strerror(errno)));
++  struct _stati64 st{};
++  if (_fstati64(disc_fd, &st) != 0 || st.st_size < (long long)disc_header.size())
++    return fail(error, "ISO is missing its disc header");
++#else
+   disc_fd = open(cfg.iso_path.c_str(), O_RDONLY | O_CLOEXEC);
+   if (disc_fd < 0) return fail(error, "cannot open ISO: " + std::string(std::strerror(errno)));
+   struct stat st{};
+   if (fstat(disc_fd, &st) != 0 || st.st_size < off_t(disc_header.size()))
+     return fail(error, "ISO is missing its disc header");
++#endif
+   disc_size = static_cast<uint64_t>(st.st_size);
+   if (!read_disc(0, disc_header.data(), disc_header.size())) return fail(error, "cannot read ISO header");
+   if (std::memcmp(disc_header.data(), "GALE01", 6) || disc_header[7] != 2 ||
+@@ -277,6 +301,7 @@ void pump_events() {
  }
  
  void audio_tick() {
@@ -47,7 +192,7 @@ index 26670fc..ca94352 100644
    if (!audio.running || !audio.buffer || !audio.bytes || audio.awaiting || count.ticks < audio.next) return;
    const uint64_t period = uint64_t(audio.bytes) * MU_TB_HZ / (uint64_t(audio.rate) * 4);
    audio.next += std::max<uint64_t>(period, 1);
-@@ -364,6 +366,7 @@ int32_t h_vi_idle() {
+@@ -364,6 +389,7 @@ int32_t h_vi_idle() {
  
  void h_pad_read(MuPadStatus out[4]) {
    if (!out) return;
@@ -55,7 +200,79 @@ index 26670fc..ca94352 100644
    pump_events();
    if (input_script.active()) {
      MuStatePod state{};
-@@ -822,6 +825,7 @@ MuHostApi make_api() {
+@@ -538,6 +564,14 @@ bool persist(SavedFile& file) {
+     return true;
+   };
+   bool ok=write_all(file.header.data(), file.header.size()) && write_all(file.data.data(), file.data.size());
++#ifdef _WIN32
++  if (ok) ok=_commit(fd)==0;
++  const int saved_errno=errno;
++  if (close(fd)!=0) ok=false;
++  if (ok) ok=mu_win::rename_replace(path.data(), target.c_str())==0;
++  if (!ok) { unlink(path.data()); log("card: cannot commit save %s: %s", target.string().c_str(), std::strerror(saved_errno)); return false; }
++  file.path=target;
++#else
+   if (ok) ok=fsync(fd)==0;
+   const int saved_errno=errno;
+   if (close(fd)!=0) ok=false;
+@@ -547,6 +581,7 @@ bool persist(SavedFile& file) {
+   // Flush the directory entry as well as the file data for crash-safe saves.
+   const int dirfd=open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+   if (dirfd>=0) { fsync(dirfd); close(dirfd); }
++#endif
+   return true;
+ }
+ int32_t mount(int32_t chan) {
+@@ -556,13 +591,18 @@ int32_t mount(int32_t chan) {
+   else {
+     const char* xdg=std::getenv("XDG_DATA_HOME");
+     const char* home=std::getenv("HOME");
++#ifdef _WIN32
++    const char* appdata=std::getenv("LOCALAPPDATA");
++    if (appdata && *appdata) directory=std::filesystem::path(appdata)/"melee-unlocked"/"Card A";
++    else
++#endif
+     if (xdg && *xdg && xdg[0]=='/') directory=std::filesystem::path(xdg)/"melee-unlocked"/"Card A";
+     else if (home && *home) directory=std::filesystem::path(home)/".local"/"share"/"melee-unlocked"/"Card A";
+     else return no_card;
+   }
+   std::error_code ec;
+   std::filesystem::create_directories(directory, ec);
+-  if (ec) { log("card: cannot open folder %s: %s", directory.c_str(), ec.message().c_str()); return no_card; }
++  if (ec) { log("card: cannot open folder %s: %s", directory.string().c_str(), ec.message().c_str()); return no_card; }
+   std::vector<std::filesystem::path> entries;
+   for (std::filesystem::directory_iterator it(directory, ec), end; !ec && it!=end; it.increment(ec))
+     if (it->path().extension()==".gci") entries.push_back(it->path());
+@@ -573,7 +613,7 @@ int32_t mount(int32_t chan) {
+   for (const auto& path : entries) {
+     if (slot>=max_files) break;
+     auto file=std::make_unique<SavedFile>();
+-    FILE* in=std::fopen(path.c_str(), "rb");
++    FILE* in=std::fopen(path.string().c_str(), "rb");
+     if (!in) continue;
+     const bool header_ok=std::fread(file->header.data(), 1, 64, in)==64;
+     const uint32_t blocks=header_ok ? file->blocks() : 0;
+@@ -581,16 +621,16 @@ int32_t mount(int32_t chan) {
+     bool ok=!ec && blocks && blocks<=total_blocks && length==64ull+uint64_t(blocks)*sector;
+     if (ok) { file->data.resize(size_t(blocks)*sector); ok=std::fread(file->data.data(),1,file->data.size(),in)==file->data.size(); }
+     std::fclose(in);
+-    if (!ok || used()+blocks>total_blocks) { log("card: ignored invalid or oversized GCI %s", path.c_str()); continue; }
++    if (!ok || used()+blocks>total_blocks) { log("card: ignored invalid or oversized GCI %s", path.string().c_str()); continue; }
+     file->path=path;
+     if (same_game(*file) && find(file->name().c_str())>=0) {
+-      log("card: duplicate save name in %s; using the first file alphabetically", path.c_str());
++      log("card: duplicate save name in %s; using the first file alphabetically", path.string().c_str());
+       continue;
+     }
+     saved[slot++]=std::move(file);
+   }
+   mounted=true;
+-  log("card: native slot A: %s, %zu files", directory.c_str(), slot);
++  log("card: native slot A: %s, %zu files", directory.string().c_str(), slot);
+   return ready;
+ }
+ SavedFile* get(int32_t chan, int32_t file) {
+@@ -822,6 +862,7 @@ MuHostApi make_api() {
    h.display_options=h_zero_u32; h.music_volume=h_music; h.native_draw_identity=h_zero_i32;
    h.mod_flags=h_zero_u32; h.slippi_command=h_slippi; h.resim_phase=h_resim;
    h.hud_scales=h_hud_scales; h.vi_idle_step=h_vi_idle;
@@ -63,11 +280,186 @@ index 26670fc..ca94352 100644
  #ifdef MELEE_LINUX_GRAPHICS
    h.native_pose_capture_enabled=h_pose_enabled;
    h.native_pose_snapshot=h_pose_snapshot;
+@@ -858,6 +899,44 @@ void ax_output(const int16_t* rl, uint32_t frames) {
+ #endif
+ }
+ 
++#ifdef _WIN32
++// The PE image: it must sit at 0x82800000 (the game is linked there with relocation off). Every
++// section is a mapping; the writable ones are the image's state regions.
++bool inspect_image(std::string* error) {
++  const auto base = reinterpret_cast<uintptr_t>(module);
++  if (base != game_image_base)
++    return fail(error, "melee_game.dll did not load at 0x82800000 (it loaded at " + std::to_string(base) + ")");
++  const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
++  const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
++  const IMAGE_SECTION_HEADER* section = IMAGE_FIRST_SECTION(nt);
++  for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++section) {
++    const uint32_t size = std::max<uint32_t>(section->Misc.VirtualSize, section->SizeOfRawData);
++    if (!size) continue;
++    const uintptr_t address = base + section->VirtualAddress;
++    image_mappings.push_back({reinterpret_cast<void*>(address), size});
++    if (section->Characteristics & IMAGE_SCN_MEM_WRITE) image_regions.push_back({reinterpret_cast<void*>(address), size});
++  }
++  image_bytes = nt->OptionalHeader.SizeOfImage;
++  if (image_mappings.empty() || image_regions.empty()) return fail(error, "cannot inspect melee_game.dll sections");
++  if (uint64_t(game_image_base) + image_bytes > mem1_base + (64u << 20))
++    return fail(error, "game image extends past the 64 MiB GX physical address window");
++  log("source game: PE at %08lX, %u bytes, %zu writable sections", (unsigned long)game_image_base, image_bytes, image_regions.size());
++  return true;
++}
++// Hold MEM1's and the game image's address ranges from process start (before any heap block can
++// land there) until reserve_memory maps MEM1 and the library is loaded, as port/app/source_host.cpp
++// does for the image.
++struct FixedRangeReservation {
++  void* mem1 = nullptr;
++  void* image = nullptr;
++  FixedRangeReservation() {
++    mem1 = VirtualAlloc(reinterpret_cast<void*>(mem1_base), mem1_bytes, MEM_RESERVE, PAGE_NOACCESS);
++    image = VirtualAlloc(reinterpret_cast<void*>(game_image_base), 0x04000000u, MEM_RESERVE, PAGE_NOACCESS);
++  }
++  void release_mem1() { if (mem1) VirtualFree(mem1, 0, MEM_RELEASE); mem1 = nullptr; }
++  void release_image() { if (image) VirtualFree(image, 0, MEM_RELEASE); image = nullptr; }
++} fixed_ranges;
++#else
+ bool inspect_image(std::string* error) {
+   struct link_map* map = nullptr;
+   if (dlinfo(module, RTLD_DI_LINKMAP, &map) != 0 || !map) return fail(error, "cannot inspect game ELF mappings");
+@@ -891,6 +970,7 @@ bool inspect_image(std::string* error) {
+   log("source game: ELF at %08lX, %u bytes, %zu writable load segments", (unsigned long)game_image_base, image_bytes, image_regions.size());
+   return true;
+ }
++#endif
+ } // namespace
+ 
+ void log(const char* format, ...) { va_list args; va_start(args, format); write_log(format, args); va_end(args); }
+@@ -898,6 +978,22 @@ void set_video_sinks(FifoSink fifo, RetraceSink retrace, void* user) { fifo_sink
+ void set_frame_observer(FrameObserver observer, void* user) { frame_observer=observer; observer_user=user; }
+ bool reserve_memory(std::string* error) {
+   if (memory_reserved) return true;
++#ifdef _WIN32
++  fixed_ranges.release_mem1();
++  void* mem = VirtualAlloc(reinterpret_cast<void*>(mem1_base), mem1_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
++  if (mem != reinterpret_cast<void*>(mem1_base)) {
++    const std::string message = "cannot reserve MEM1 at 0x80000000: " + mu_win::last_error();
++    if (mem) VirtualFree(mem, 0, MEM_RELEASE);
++    return fail(error, message);
++  }
++  void* cache = VirtualAlloc(reinterpret_cast<void*>(locked_cache_base), locked_cache_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
++  if (cache != reinterpret_cast<void*>(locked_cache_base)) {
++    const std::string message = "cannot reserve locked cache at 0xE0000000: " + mu_win::last_error();
++    if (cache) VirtualFree(cache, 0, MEM_RELEASE);
++    VirtualFree(mem, 0, MEM_RELEASE);
++    return fail(error, message);
++  }
++#else
+   auto reserve = [](uintptr_t address, size_t bytes) -> void* {
+ #ifdef MAP_FIXED_NOREPLACE
+     void* p = mmap(reinterpret_cast<void*>(address), bytes, PROT_READ | PROT_WRITE,
+@@ -923,6 +1019,7 @@ bool reserve_memory(std::string* error) {
+     munmap(mem, mem1_bytes);
+     return fail(error, message);
+   }
++#endif
+   memory_reserved = true;
+   return true;
+ }
+@@ -940,7 +1037,11 @@ bool initialize(const Config& config, std::string* error) {
+   if (!cfg.input_script.empty() && !input_script.load(cfg.input_script,error)) return startup_failed();
+   // Linux uses the game's own native AX music stream until a native jukebox
+   // service is wired. Keep ordinary Melee Unlocked gameplay options enabled.
++#ifdef _WIN32
++  if (!std::getenv("MELEE_NO_JUKEBOX")) mu_win::setenv("MELEE_NO_JUKEBOX","1",0);
++#else
+   if (!std::getenv("MELEE_NO_JUKEBOX")) setenv("MELEE_NO_JUKEBOX","1",0);
++#endif
+   if (!load_disc(error)) return startup_failed();
+   if (cfg.has_time_base) boot_ticks=cfg.time_base;
+   else {
+@@ -948,17 +1049,30 @@ bool initialize(const Config& config, std::string* error) {
+     // interpreting that local calendar as UTC, rather than dating saves UTC.
+     const std::time_t now=std::time(nullptr);
+     std::tm local{};
++#ifdef _WIN32
++    localtime_s(&local,&now);
++    const int64_t local_seconds=_mkgmtime(&local);
++#else
+     localtime_r(&now,&local);
+     const int64_t local_seconds=timegm(&local);
++#endif
+     boot_ticks=uint64_t(std::max<int64_t>(0,local_seconds-946684800))*MU_TB_HZ;
+   }
+   aram.assign(aram_bytes, 0);
+   api=make_api();
++#ifdef _WIN32
++  fixed_ranges.release_image();
++  module=LoadLibraryA(cfg.game_path.c_str());
++  if (!module) { fail(error, "cannot load native game DLL " + cfg.game_path + ": " + mu_win::last_error()); return startup_failed(); }
++  if (!inspect_image(error)) return startup_failed();
++  auto entry=reinterpret_cast<MuGameEntry>(reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(module), "mu_game_entry")));
++#else
+   module=dlopen(cfg.game_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+   if (!module) { fail(error, "cannot load native game ELF: " + std::string(dlerror())); return startup_failed(); }
+   if (!inspect_image(error)) return startup_failed();
+   dlerror();
+   auto entry=reinterpret_cast<MuGameEntry>(dlsym(module, "mu_game_entry"));
++#endif
+   if (!entry || entry(&api, &game) != 0 || game.version != MU_GAME_API_VERSION ||
+       !game.run || !game.retrace || !game.fire_alarms || !game.state_snapshot ||
+       !game.state_regions || !game.state_exclusions || !game.snapshot_ranges || !game.practice) {
+@@ -1011,13 +1125,22 @@ void shutdown() {
+   for (auto& controller : controllers) { if (controller) SDL_GameControllerClose(controller); controller=nullptr; }
+   if (sdl_owned) { SDL_QuitSubSystem(sdl_owned); sdl_owned=0; }
+ #endif
++#ifdef _WIN32
++  if (module) { FreeLibrary(static_cast<HMODULE>(module)); module=nullptr; }
++#else
+   if (module) { dlclose(module); module=nullptr; }
++#endif
+   game={}; api={}; image_regions.clear(); image_mappings.clear(); image_bytes=0;
+   if (disc_fd >= 0) { close(disc_fd); disc_fd=-1; }
+   files.clear(); paths.clear(); completions.clear(); aram.clear();
+   if (memory_reserved) {
++#ifdef _WIN32
++    VirtualFree(reinterpret_cast<void*>(mem1_base), 0, MEM_RELEASE);
++    VirtualFree(reinterpret_cast<void*>(locked_cache_base), 0, MEM_RELEASE);
++#else
+     munmap(reinterpret_cast<void*>(mem1_base), mem1_bytes);
+     munmap(reinterpret_cast<void*>(locked_cache_base), locked_cache_bytes);
++#endif
+     memory_reserved=false;
+   }
+   if (log_file) { std::fclose(log_file); log_file=nullptr; }
+@@ -1054,7 +1177,12 @@ bool service_self_test(const char* scratch_directory, std::string* error) {
+   if (ec) return fail(error,"cannot create self-test scratch directory: "+ec.message());
+   const std::string pattern=(root/"linux-host-test-XXXXXX").string();
+   std::vector<char> name(pattern.begin(),pattern.end()); name.push_back(0);
++#ifdef _WIN32
++  if (_mktemp_s(name.data(), name.size()) != 0 || !std::filesystem::create_directory(name.data(), ec))
++    return fail(error,"cannot create private self-test folder");
++#else
+   if (!mkdtemp(name.data())) return fail(error,"cannot create private self-test folder");
++#endif
+   const std::filesystem::path test_dir=name.data();
+   bool success=false;
+   auto expect=[](bool condition,const char* message) { if (!condition) throw std::runtime_error(message); };
 diff --git a/port/linux/host_services.h b/port/linux/host_services.h
-index 9aa5fea..a954401 100644
+index 9aa5fea..9c82c2f 100644
 --- a/port/linux/host_services.h
 +++ b/port/linux/host_services.h
-@@ -33,6 +33,17 @@ struct Config {
+@@ -15,7 +15,11 @@ constexpr uintptr_t game_image_base = 0x82800000u;
+ 
+ struct Config {
+   std::string iso_path;
++#ifdef _WIN32
++  std::string game_path = "melee_game.dll";
++#else
+   std::string game_path = "./melee_game.so";
++#endif
+   std::string log_path;
+   // Empty selects $XDG_DATA_HOME/melee-unlocked/Card A (or ~/.local/share).
+   // The caller can use an isolated directory for acceptance runs.
+@@ -33,6 +37,17 @@ struct Config {
    uint64_t time_base = 0; // GameCube epoch, 40.5 MHz ticks since 2000-01-01.
    bool has_match = false;
    MuMatchOverride match{};
@@ -86,18 +478,46 @@ index 9aa5fea..a954401 100644
  
  struct Counters {
 diff --git a/port/linux/main.cpp b/port/linux/main.cpp
-index ccca855..7ebe289 100644
+index ccca855..18d99b3 100644
 --- a/port/linux/main.cpp
 +++ b/port/linux/main.cpp
-@@ -1,6 +1,7 @@
+@@ -1,6 +1,10 @@
  // Native Linux entry point for Melee Unlocked's source game.
  // SPDX-License-Identifier: GPL-3.0-or-later
  #include "host_services.h"
 +#include "replay_host.h"
++#ifdef _WIN32
++#include "win_compat.h"   // MIMIC: MinGW-w64 Windows build
++#endif
  #include <cerrno>
  #include <cstdio>
  #include <cstdlib>
-@@ -159,6 +160,20 @@ int main(int argc, char** argv) {
+@@ -113,12 +117,24 @@ int main(int argc, char** argv) {
+     double display_fps = 120;
+     bool presenter_test = false;
+     std::error_code path_error;
++#ifdef _WIN32
++    wchar_t self[32768];
++    const DWORD self_length = GetModuleFileNameW(nullptr, self, 32768);
++    if (!self_length || self_length >= 32768) path_error = std::make_error_code(std::errc::filename_too_long);
++    const std::filesystem::path binary(self_length && self_length < 32768 ? std::wstring(self, self_length) : std::wstring());
++    if (!path_error) config.game_path = (binary.parent_path() / "melee_game.dll").string();
++    if (!std::getenv("MELEE_DSP_COEF") && !path_error) {
++      const auto coefficients = binary.parent_path() / "Sys/GC/dsp_coef.bin";
++      if (std::filesystem::is_regular_file(coefficients)) mu_win::setenv("MELEE_DSP_COEF", coefficients.string().c_str(), 0);
++    }
++#else
+     const auto binary = std::filesystem::read_symlink("/proc/self/exe", path_error);
+     if (!path_error) config.game_path = (binary.parent_path() / "melee_game.so").string();
+     if (!std::getenv("MELEE_DSP_COEF") && !path_error) {
+       const auto coefficients = binary.parent_path() / "Sys/GC/dsp_coef.bin";
+       if (std::filesystem::is_regular_file(coefficients)) setenv("MELEE_DSP_COEF", coefficients.c_str(), 0);
+     }
++#endif
+     for (int index = 1; index < argc; ++index) {
+       const std::string arg(argv[index]);
+       auto next = [&]() -> const char* {
+@@ -159,6 +175,24 @@ int main(int argc, char** argv) {
        else if (arg == "--log-file") config.log_path = next();
        else if (arg == "--card-dir") config.card_dir = next();
        else if (arg == "--input-script") config.input_script = next();
@@ -113,12 +533,16 @@ index ccca855..7ebe289 100644
 +      }
 +      else if (arg == "--env-online-rng") config.env_online_rng = true;
 +      else if (arg == "--no-audio") config.no_audio = true;
++#ifdef _WIN32
++      else if (arg == "--no-render") { config.no_render = true; mu_win::setenv("MELEE_SKIP_RENDER", "1", 1); }
++#else
 +      else if (arg == "--no-render") { config.no_render = true; setenv("MELEE_SKIP_RENDER", "1", 1); }
++#endif
 +      else if (arg == "--env-seed") { config.has_env_seed = true; config.env_seed = uint32_t(number(next(), "env seed")); }
        else if (arg == "--state-digest") digest_path = next();
        else if (arg == "--frames") {
          const auto frames = number(next(), "frame count");
-@@ -203,6 +218,14 @@ int main(int argc, char** argv) {
+@@ -203,6 +237,14 @@ int main(int argc, char** argv) {
      if (!config.headless) throw std::runtime_error("this build has no graphics; rebuild with MELEE_LINUX_GRAPHICS=ON");
  #endif
      std::string error;
@@ -135,10 +559,10 @@ index ccca855..7ebe289 100644
      Presentation presentation;
 diff --git a/port/linux/replay_host.cpp b/port/linux/replay_host.cpp
 new file mode 100644
-index 0000000..7cf4fbb
+index 0000000..fa4d8bb
 --- /dev/null
 +++ b/port/linux/replay_host.cpp
-@@ -0,0 +1,404 @@
+@@ -0,0 +1,435 @@
 +// Linux --replay. See replay_host.h.
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#include "replay_host.h"
@@ -157,7 +581,12 @@ index 0000000..7cf4fbb
 +#include <memory>
 +#include <unordered_map>
 +#include <vector>
++#ifdef _WIN32
++#include <fcntl.h>
++#include <io.h>
++#else
 +#include <unistd.h>
++#endif
 +
 +namespace linux_host::replay {
 +namespace {
@@ -176,6 +605,9 @@ index 0000000..7cf4fbb
 +// read returns (frame -123 consumes the last of them). Wire format, host -> controller: u32 kind (1 frame, 2 done), u32 size,
 +// then `size` bytes of events (u8 command, u32 LE size, payload). Controller -> host: 4 x
 +// {u16 button, i8 stick_x, stick_y, sub_x, sub_y, u8 trigger_l, trigger_r} (32 bytes, LE).
++// The descriptors may be the host's stdin and stdout (--env-fds 0,1; how Windows runs it, where a
++// child can't inherit other pipe descriptors): stdout is then moved to a private descriptor and
++// descriptor 1 pointed at stderr, so nothing else the process prints can reach the stream.
 +bool g_env = false;
 +int g_in = -1, g_out = -1;
 +std::vector<uint8_t> g_pending;
@@ -195,7 +627,11 @@ index 0000000..7cf4fbb
 +bool write_all(int fd, const void* data, size_t size) {
 +  const uint8_t* p = (const uint8_t*)data;
 +  while (size) {
++#ifdef _WIN32
++    const int n = ::_write(fd, p, size > (1u << 30) ? (1u << 30) : unsigned(size));
++#else
 +    const ssize_t n = ::write(fd, p, size);
++#endif
 +    if (n < 0 && errno == EINTR) continue;
 +    if (n <= 0) return false;
 +    p += n; size -= (size_t)n;
@@ -206,7 +642,11 @@ index 0000000..7cf4fbb
 +bool read_all(int fd, void* data, size_t size) {
 +  uint8_t* p = (uint8_t*)data;
 +  while (size) {
++#ifdef _WIN32
++    const int n = ::_read(fd, p, size > (1u << 30) ? (1u << 30) : unsigned(size));
++#else
 +    const ssize_t n = ::read(fd, p, size);
++#endif
 +    if (n < 0 && errno == EINTR) continue;
 +    if (n <= 0) return false;
 +    p += n; size -= (size_t)n;
@@ -248,7 +688,7 @@ index 0000000..7cf4fbb
 +    const size_t us = stem.find_last_of('_');
 +    files.push_back({us != std::string::npos ? std::atoi(stem.substr(us + 1).c_str()) : 0, e.path()});
 +  }
-+  if (files.empty()) logf("no injection lists under %s: every code counts as gameplay", dir.c_str());
++  if (files.empty()) logf("no injection lists under %s: every code counts as gameplay", dir.string().c_str());
 +  std::stable_sort(files.begin(), files.end(), [](auto& a, auto& b) { return a.first < b.first; });
 +  for (auto& [num, path] : files) {
 +    std::ifstream f(path);
@@ -461,6 +901,21 @@ index 0000000..7cf4fbb
 +  g_online_rng = online_rng;
 +  for (int i = 0; i < 4; ++i) g_port_used[i] = g_start.game_info[0x60 + 0x24 * i + 1] != 3;   // player type 3: none
 +  g_env = true;
++#ifdef _WIN32
++  _setmode(fd_in, _O_BINARY);
++  _setmode(fd_out, _O_BINARY);
++#endif
++  if (fd_out == 1) {   // stdout carries the stream: keep it to ourselves (see the wire format above)
++    std::fflush(stdout);
++#ifdef _WIN32
++    fd_out = _dup(1);
++    if (fd_out < 0 || _dup2(2, 1) != 0) { logf("env: cannot take over stdout"); return false; }
++    _setmode(fd_out, _O_BINARY);
++#else
++    fd_out = dup(1);
++    if (fd_out < 0 || dup2(2, 1) < 0) { logf("env: cannot take over stdout"); return false; }
++#endif
++  }
 +  g_in = fd_in;
 +  g_out = fd_out;
 +  logf("env: live match from %s, %s RNG, seed %s%08X, ports %d%d%d%d", template_slp.c_str(),
@@ -572,6 +1027,92 @@ index 0000000..5b44911
 +void env_pads(MuPadStatus out[4]);   // pad_read in env mode
 +void install(MuHostApi& h);   // fills the version 9 replay group
 +}  // namespace linux_host::replay
+diff --git a/port/linux/win_compat.h b/port/linux/win_compat.h
+new file mode 100644
+index 0000000..77ab7cc
+--- /dev/null
++++ b/port/linux/win_compat.h
+@@ -0,0 +1,70 @@
++// MIMIC: the few POSIX calls the native host makes, for a MinGW-w64 (GCC) Windows build of
++// port/linux. Included only on _WIN32; the Linux build never sees this file.
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#ifdef _WIN32
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#include <io.h>
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <cstdint>
++#include <cstdlib>
++#include <string>
++
++#ifndef O_CLOEXEC
++#define O_CLOEXEC 0
++#endif
++
++// unlink() of a std::filesystem::path (wide on Windows).
++inline int unlink(const wchar_t* path) { return _wunlink(path); }
++
++namespace mu_win {
++// pread on a CRT descriptor: positioned ReadFile on its handle (no shared file pointer).
++inline long long pread(int fd, void* out, size_t bytes, uint64_t offset) {
++  const HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
++  if (handle == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
++  OVERLAPPED at{};
++  at.Offset = DWORD(offset);
++  at.OffsetHigh = DWORD(offset >> 32);
++  DWORD got = 0;
++  const DWORD want = bytes > (1u << 30) ? (1u << 30) : DWORD(bytes);
++  if (!ReadFile(handle, out, want, &got, &at)) {
++    if (GetLastError() == ERROR_HANDLE_EOF) return 0;
++    errno = EIO;
++    return -1;
++  }
++  return got;
++}
++// Both the CRT's copy (getenv in this program and in melee_game.dll, which share the UCRT) and the
++// process environment block.
++inline int setenv(const char* name, const char* value, int overwrite) {
++  if (!overwrite && std::getenv(name)) return 0;
++  SetEnvironmentVariableA(name, value);
++  return _putenv_s(name, value);
++}
++// rename() that replaces an existing target, as POSIX rename does. `from` is in the ANSI code page
++// (what mkstemp opened it with; UTF-8 under the manifest in win_utf8.rc).
++inline int rename_replace(const char* from, const wchar_t* to) {
++  const int n = MultiByteToWideChar(CP_ACP, 0, from, -1, nullptr, 0);
++  std::wstring wide(n > 0 ? size_t(n) : 0, L'\0');
++  if (n <= 0 || !MultiByteToWideChar(CP_ACP, 0, from, -1, wide.data(), n)) { errno = EINVAL; return -1; }
++  if (MoveFileExW(wide.c_str(), to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return 0;
++  errno = EACCES;
++  return -1;
++}
++inline std::string last_error() {
++  char text[256] = {};
++  const DWORD code = GetLastError();
++  FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, code, 0, text, sizeof text, nullptr);
++  std::string s(text);
++  while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
++  return "error " + std::to_string(code) + (s.empty() ? "" : ": " + s);
++}
++}  // namespace mu_win
++#endif
+diff --git a/port/linux/win_utf8.rc b/port/linux/win_utf8.rc
+new file mode 100644
+index 0000000..d428c13
+--- /dev/null
++++ b/port/linux/win_utf8.rc
+@@ -0,0 +1,4 @@
++// MIMIC: the Windows build of the headless host takes its command line and file names as UTF-8
++// (port/app's manifest; Windows 10 1903 and later).
++// SPDX-License-Identifier: GPL-2.0-or-later
++1 24 "../app/utf8.manifest"
 diff --git a/port/runtime/abi/mu_host.h b/port/runtime/abi/mu_host.h
 index 33bfb6a..cf0add5 100644
 --- a/port/runtime/abi/mu_host.h
@@ -587,6 +1128,19 @@ index 33bfb6a..cf0add5 100644
  } MuReplayStart;
  
  /* One character's record in a fetched frame (Dolphin's prepareCharacterFrameData). */
+diff --git a/port/third_party/slippilib/SlippiGame.cpp b/port/third_party/slippilib/SlippiGame.cpp
+index 5e57a81..7b31c22 100644
+--- a/port/third_party/slippilib/SlippiGame.cpp
++++ b/port/third_party/slippilib/SlippiGame.cpp
+@@ -575,7 +575,7 @@ namespace Slippi {
+ #ifdef _WIN32
+     // On Windows, we need to convert paths to std::wstring to deal with UTF-8
+     std::wstring convertedPath = std::wstring_convert<std::codecvt_utf8<wchar_t>>().from_bytes(path);
+-    result->file = std::make_unique<std::ifstream>(convertedPath, std::ios::in | std::ios::binary);
++    result->file = std::make_unique<std::ifstream>(convertedPath.c_str(), std::ios::in | std::ios::binary);
+ #else
+     result->file = std::make_unique<std::ifstream>(path, std::ios::in | std::ios::binary);
+ #endif
 diff --git a/sourceport/game/shim/mu_replay.c b/sourceport/game/shim/mu_replay.c
 index 2b6a70b..a63d718 100644
 --- a/sourceport/game/shim/mu_replay.c

@@ -14,21 +14,32 @@ address 0x80000000 and keeps all state in globals.
 Pads are raw controller values, exactly what PADRead returns on hardware (and what Slippi records
 as the pre-frame "raw" fields): the game does its own clamping and deadzones.
 
+On Windows (the sim built by tools/build_native_sim_windows.ps1) the stream runs over the child's
+stdin and stdout (`--env-fds 0,1`) with a reader thread, since Windows can't hand a child other pipe
+descriptors or select() on a pipe. Linux keeps the two private pipes.
+
     sim = MeleeSim("replays/some_1v1.slp")
     frame = sim.reset()
     while not sim.done:
         frame = sim.step([Pad(), Pad(), Pad(), Pad()])
 """
 import os
+import queue
 import select
 import struct
 import subprocess
 import tempfile
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-DEFAULT_EXE = REPO / "sim/melee-unlocked/build-linux/port/linux/melee_linux"
+_WINDOWS = os.name == "nt"
+# DRILL_SIM_EXE: the built sim's absolute path (the Drill desktop app keeps it in its data dir, built
+# by tools/build_native_sim_windows.ps1); otherwise this checkout's sim/.
+DEFAULT_EXE = (Path(os.environ["DRILL_SIM_EXE"]) if os.environ.get("DRILL_SIM_EXE") else
+               REPO / ("sim/melee-unlocked/build-win/port/linux/melee_linux.exe" if _WINDOWS else
+                       "sim/melee-unlocked/build-linux/port/linux/melee_linux"))
 DEFAULT_ISO = REPO / "melee.iso"
 
 FRAME_START, PRE_FRAME, POST_FRAME, FRAME_BOOKEND = 0x3A, 0x37, 0x38, 0x3C
@@ -95,6 +106,41 @@ def to_frames(events):
     return frames
 
 
+class _PipeReader:
+    """Reads a pipe on a thread (Windows has no select() on pipes): read(n, timeout) waits up to
+    `timeout` seconds for each chunk, b"" at end of stream."""
+
+    def __init__(self, f):
+        self._q = queue.SimpleQueue()
+        self._buf = bytearray()
+        self._eof = False
+        threading.Thread(target=self._run, args=(f,), daemon=True).start()
+
+    def _run(self, f):
+        try:
+            while True:
+                chunk = f.read(1 << 16)
+                if not chunk:
+                    break
+                self._q.put(chunk)
+        except (OSError, ValueError):
+            pass
+        self._q.put(b"")
+
+    def read(self, n, timeout):
+        while len(self._buf) < n and not self._eof:
+            try:
+                chunk = self._q.get(timeout=timeout)
+            except queue.Empty:
+                raise TimeoutError from None
+            if not chunk:
+                self._eof = True
+            self._buf += chunk
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+
 class MeleeSim:
     def __init__(self, template_slp, exe=DEFAULT_EXE, iso=DEFAULT_ISO, seed=None, rng="offline",
                  audio=False, render=None, log_path=None, timeout=30.0):
@@ -119,6 +165,7 @@ class MeleeSim:
         self.proc = None
         self.done = True
         self._tmp = None
+        self._reader = None
         self.extra_frames = 0   # engine frames that ran without a pad read of their own
 
     def reset(self, initial_pads=None):
@@ -126,11 +173,16 @@ class MeleeSim:
         controller state going into the match (neutral by default): frame -123 runs on it."""
         self.close()
         self._tmp = tempfile.TemporaryDirectory(prefix="meleesim_")
-        to_host_r, to_host_w = os.pipe()
-        from_host_r, from_host_w = os.pipe()
+        if _WINDOWS:
+            to_host_r = from_host_w = None
+            fds = "0,1"   # the child's stdin and stdout
+        else:
+            to_host_r, to_host_w = os.pipe()
+            from_host_r, from_host_w = os.pipe()
+            fds = f"{to_host_r},{from_host_w}"
         cmd = [str(self.exe), "--iso", self.iso, "--headless", "--fast",
                "--card-dir", os.path.join(self._tmp.name, "card"),
-               "--env-template", self.template, "--env-fds", f"{to_host_r},{from_host_w}"]
+               "--env-template", self.template, "--env-fds", fds]
         if self.seed is not None:
             cmd += ["--env-seed", str(self.seed)]
         if self.rng == "online":
@@ -142,12 +194,21 @@ class MeleeSim:
         if self.log_path:
             cmd += ["--log-file", str(self.log_path)]
         # cwd: the checkout root, where the host finds port/slippi_sys_playback.
-        self.proc = subprocess.Popen(cmd, cwd=self.exe.parents[3], pass_fds=(to_host_r, from_host_w),
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        os.close(to_host_r)
-        os.close(from_host_w)
-        self._w = os.fdopen(to_host_w, "wb", buffering=0)
-        self._r = os.fdopen(from_host_r, "rb", buffering=0)
+        if _WINDOWS:
+            self.proc = subprocess.Popen(cmd, cwd=self.exe.parents[3], stdin=subprocess.PIPE,
+                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
+                                         creationflags=subprocess.CREATE_NO_WINDOW)
+            self._w = self.proc.stdin
+            self._r = self.proc.stdout
+            self._reader = _PipeReader(self._r)
+        else:
+            self.proc = subprocess.Popen(cmd, cwd=self.exe.parents[3], pass_fds=(to_host_r, from_host_w),
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            os.close(to_host_r)
+            os.close(from_host_w)
+            self._w = os.fdopen(to_host_w, "wb", buffering=0)
+            self._r = os.fdopen(from_host_r, "rb", buffering=0)
+            self._reader = None
         self.done = False
         self._w.write(b"".join(p.pack() for p in (initial_pads or [Pad()] * 4)))
         return self._recv()
@@ -179,6 +240,14 @@ class MeleeSim:
         return self.recv()
 
     def _read(self, n):
+        if self._reader is not None:   # Windows
+            try:
+                buf = self._reader.read(n, self.timeout)
+            except TimeoutError:
+                raise TimeoutError(f"sim sent nothing for {self.timeout}s (pid {self.proc.pid})") from None
+            if len(buf) < n:
+                raise EOFError(f"sim process exited (rc={self.proc.poll()})")
+            return buf
         buf = bytearray()
         while len(buf) < n:
             if not select.select([self._r], [], [], self.timeout)[0]:
