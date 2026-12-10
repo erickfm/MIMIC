@@ -1,0 +1,10 @@
+# What the Drill server (drill/serve.py and the repo code it imports) needs at runtime.
+# Top-level pins match the versions the server is developed and tested with on the owner's box.
+# Regenerate the per-platform locks with: bash ../scripts/lock-python.sh
+numpy==2.1.3
+pandas==3.0.1
+pyarrow==21.0.0
+torch==2.11.0
+melee==0.45.1
+peppi-py==0.8.6
+huggingface_hub==0.36.2

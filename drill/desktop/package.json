@@ -1,0 +1,31 @@
+{
+  "name": "drill-desktop",
+  "productName": "Drill",
+  "version": "0.1.0",
+  "description": "Drill: review your Melee replays against a master-level model.",
+  "private": true,
+  "main": "main.js",
+  "license": "UNLICENSED",
+  "author": "Drill",
+  "scripts": {
+    "start": "electron .",
+    "fetch-uv": "node scripts/fetch-uv.js",
+    "stage": "node scripts/stage-server.js",
+    "lock-python": "bash scripts/lock-python.sh",
+    "dist:linux": "node scripts/fetch-uv.js linux && node scripts/stage-server.js && electron-builder --linux AppImage",
+    "dist:win": "node scripts/fetch-uv.js win && node scripts/stage-server.js && electron-builder --win nsis"
+  },
+  "drill": {
+    "uvVersion": "0.12.23",
+    "uvSha256": {
+      "linux": "9167d72b3319674b6303c4cbe071854bba13ebdf3d76b1a7cbdc175471fb66d6",
+      "win": "75d05de6762778c31ee183398de7dd15093fad0ed90b1f236d8205ea5ec00c90"
+    },
+    "pythonVersion": "3.12.15",
+    "defaultPort": 8765
+  },
+  "devDependencies": {
+    "electron": "45.3.0",
+    "electron-builder": "26.18.0"
+  }
+}

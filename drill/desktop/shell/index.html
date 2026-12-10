@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:">
+  <title>Drill</title>
+  <link rel="stylesheet" href="shell.css">
+</head>
+<body>
+  <main id="root">
+    <section id="loading" hidden>
+      <h1>Drill</h1>
+      <p id="loadingText">Starting…</p>
+      <p class="muted" id="loadingDetail"></p>
+    </section>
+
+    <section id="error" hidden>
+      <h1>Drill couldn't start</h1>
+      <p id="errorText"></p>
+      <p class="muted">The end of the server's log:</p>
+      <pre id="errorTail" class="log tall"></pre>
+      <div class="row">
+        <button id="errorRetry" class="primary">Try again</button>
+        <button id="errorLogs">Open the logs folder</button>
+        <button id="errorSetup">Run setup again</button>
+        <button id="errorQuit">Quit</button>
+      </div>
+    </section>
+
+    <section id="setup" hidden>
+      <h1>Set up Drill</h1>
+      <ol id="steps" class="steps"></ol>
+
+      <div class="step" data-step="python" hidden>
+        <h2>Python</h2>
+        <p>Drill runs its models in its own copy of Python, downloaded once into Drill's folder
+          (about 1 GB on disk). Nothing else on your computer changes.</p>
+        <label id="gpuRow" hidden><input type="checkbox" id="gpu"> Use my NVIDIA GPU (a larger download, about 3 GB more; faster analysis)</label>
+        <p class="muted" id="pythonState"></p>
+        <div class="row"><button id="pythonGo" class="primary">Install</button><button id="pythonCancel" hidden>Cancel</button></div>
+        <p class="muted" id="pythonStep"></p>
+        <pre class="log" id="pythonLog" hidden></pre>
+      </div>
+
+      <div class="step" data-step="iso" hidden>
+        <h2>Your game files</h2>
+        <p>Drill reads Melee from your own disc image (NTSC 1.02), the one Slippi uses. It stays on your computer.</p>
+        <p id="isoState"></p>
+        <div class="row"><button id="isoChoose">Choose ISO…</button></div>
+        <p>Replays: <span id="replayState"></span></p>
+        <div class="row"><button id="replayChoose">Change folder…</button></div>
+        <div class="row"><button id="isoNext" class="primary" disabled>Continue</button></div>
+      </div>
+
+      <div class="step" data-step="sim" hidden>
+        <h2>Build the game simulator</h2>
+        <p>To play out "what if" moments, Drill builds a copy of Melee's game logic on your computer from
+          your ISO. This happens once and can take from 5 to 40 minutes.</p>
+        <p class="muted" id="simState"></p>
+        <div class="bar" id="simBar" hidden><div></div><span></span></div>
+        <div class="row">
+          <button id="simGo" class="primary">Build</button>
+          <button id="simCancel" hidden>Cancel</button>
+          <button id="simSkip">Skip for now</button>
+        </div>
+        <pre class="log" id="simLog" hidden></pre>
+      </div>
+
+      <div class="step" data-step="models" hidden>
+        <h2>Models</h2>
+        <p>The models that play each character. Drill needs the ones for you and your opponents; it
+          downloads any missing one when it's first needed.</p>
+        <p class="muted" id="modelsState">Checking what's available…</p>
+        <div id="modelList" class="chars"></div>
+        <div class="bar" id="modelsBar" hidden><div></div><span></span></div>
+        <div class="row">
+          <button id="modelsGo" class="primary" disabled>Download</button>
+          <button id="modelsCancel" hidden>Cancel</button>
+          <button id="modelsSkip">Skip (download when needed)</button>
+        </div>
+        <pre class="log" id="modelsLog" hidden></pre>
+      </div>
+    </section>
+  </main>
+  <script src="shell.js"></script>
+</body>
+</html>

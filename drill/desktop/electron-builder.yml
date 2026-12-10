@@ -1,0 +1,47 @@
+# electron-builder: Windows NSIS installer and Linux AppImage.
+# Build: npm run dist:linux | npm run dist:win   (each fetches uv for the target and stages the server first)
+appId: app.drill.desktop
+productName: Drill
+executableName: drill
+copyright: Drill
+directories:
+  output: dist
+  buildResources: build-resources
+files:
+  - main.js
+  - preload.js
+  - package.json
+  - src/**
+  - shell/**
+  - build-resources/icon.png   # window icon at runtime (main.js)
+extraResources:
+  - from: build/server        # the Python server's code (scripts/stage-server.js)
+    to: server
+  - from: python               # lock files, launch.py, prefetch_models.py
+    to: python
+    filter: ["*.txt", "*.py", "*.in"]
+  - from: build/uv             # the uv binary for this target (scripts/fetch-uv.js)
+    to: uv
+    filter: ["uv", "uv.exe"]
+asar: true
+artifactName: Drill-${version}-${os}-${arch}.${ext}
+linux:
+  target:
+    - target: AppImage
+      arch: [x64]
+  category: Game
+  icon: build-resources/icon.png
+  synopsis: Review your Melee replays
+win:
+  target:
+    - target: nsis
+      arch: [x64]
+  icon: build-resources/icon.ico
+  # unsigned for now; SmartScreen warns on first run until it's signed
+nsis:
+  oneClick: false
+  perMachine: false             # per-user install: no admin prompt; app data stays in %APPDATA%\Drill
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  shortcutName: Drill
+  deleteAppDataOnUninstall: false

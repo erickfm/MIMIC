@@ -1,0 +1,47 @@
+:root {
+  --bg: #111318;
+  --panel: #1a1d24;
+  --text: #e6e6e6;
+  --muted: #9aa0aa;
+  --line: #2c313b;
+  --accent: #4cc9f0;
+  --bad: #ff6b6b;
+  --good: #8fd694;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--bg); color: var(--text);
+  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+main { max-width: 760px; margin: 0 auto; padding: 48px 24px; }
+h1 { font-size: 26px; margin: 0 0 16px; }
+h2 { font-size: 18px; margin: 0 0 8px; }
+p { margin: 8px 0; }
+.muted { color: var(--muted); }
+.bad { color: var(--bad); }
+.good { color: var(--good); }
+.row { display: flex; gap: 8px; flex-wrap: wrap; margin: 12px 0; }
+button {
+  font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line);
+  border-radius: 6px; padding: 6px 14px; cursor: pointer;
+}
+button:hover:not(:disabled) { border-color: var(--accent); }
+button.primary { background: var(--accent); color: #0b0d10; border-color: var(--accent); }
+button:disabled { opacity: 0.5; cursor: default; }
+.log {
+  background: #0b0d10; border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px;
+  font: 12px/1.4 ui-monospace, Consolas, monospace; white-space: pre-wrap; word-break: break-all;
+  max-height: 260px; overflow: auto; margin: 8px 0;
+}
+.log.tall { max-height: 50vh; }
+.steps { display: flex; gap: 18px; padding: 0; list-style: none; margin: 0 0 24px; color: var(--muted); flex-wrap: wrap; }
+.steps li.current { color: var(--text); font-weight: 600; }
+.steps li.done { color: var(--good); }
+.step { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 16px 20px; }
+.bar { position: relative; height: 22px; background: #0b0d10; border: 1px solid var(--line); border-radius: 6px; margin: 10px 0; overflow: hidden; }
+.bar > div { height: 100%; width: 0; background: var(--accent); opacity: 0.35; transition: width 0.3s; }
+.bar > span { position: absolute; inset: 0; padding: 0 8px; font-size: 12px; line-height: 20px; white-space: nowrap; overflow: hidden; }
+.chars { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 4px 12px; margin: 8px 0; }
+.chars label { font-size: 14px; }
+code { font: 13px ui-monospace, Consolas, monospace; }
