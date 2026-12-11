@@ -138,72 +138,232 @@ export function findPunish(convs, start) {
   for (const c of convs || []) for (const m of c.moves || []) if (m.script_start === start) return { conv: c, move: m };
   return null;
 }
-// left / right as seen from the player at the hit: dx = their x − yours
-export const sideNote = (side, dx) => (!dx || (side !== "left" && side !== "right") ? "" : (side === "right") === (dx > 0) ? "away from you" : "toward you");
-export const DI_CHOICES = [["recorded", "As it happened"], ["none", "None"], ["left", "Left"], ["right", "Right"]];
-export const FLOOR_CHOICES = [["bot", "Bot decides"], ["in place", "Tech in place"], ["left", "Tech left"], ["right", "Tech right"], ["miss", "No tech"], ["surprise", "Surprise me"]];
-export const GETUP_CHOICES = [["bot", "Bot decides"], ["stand", "Stand"], ["left", "Roll left"], ["right", "Roll right"], ["attack", "Getup attack"]];
-export const SURPRISE = ["in place", "left", "right", "miss"];   // what Surprise me picks from
-// a stored choice, made whole: {di, floor, getup}
-export function punishChoice(c) {
-  const ok = (list, v, d) => (list.some(([k]) => k === v) ? v : d);
-  return { di: ok(DI_CHOICES, c?.di, "recorded"), floor: ok(FLOOR_CHOICES, c?.floor, "bot"), getup: ok(GETUP_CHOICES, c?.getup, "bot") };
-}
-// the server's `defend` for one rep. pick: Surprise me's floor option for this rep (null: none of
-// them can happen at this hit, so the bot decides)
-export function defendBody(start, choice, pick = null) {
-  const surprise = choice.floor === "surprise", tech = surprise ? pick || "bot" : choice.floor;
-  return { start, di: choice.di, tech, getup: tech === "miss" && !surprise && choice.getup !== "bot" ? choice.getup : null };
-}
-// Surprise me: the floor options to try for a rep, in a random order, without those the server has
-// refused at this hit
-export function surpriseOrder(refused = [], rnd = Math.random) {
-  const a = SURPRISE.filter((t) => !refused.includes(t));
-  for (let i = a.length - 1; i > 0; i--) { const k = Math.floor(rnd() * (i + 1)); [a[i], a[k]] = [a[k], a[i]]; }
-  return a;
-}
-const DI_WORDS = { recorded: "as it happened", none: "none", left: "left", right: "right", up: "up", down: "down", in: "toward you", away: "away from you" };
-const TECH_WORDS = { bot: "the bot decided", "in place": "tech in place", left: "tech left", right: "tech right", in: "tech toward you", away: "tech away", miss: "no tech" };
-const GETUP_WORDS = { stand: "stood up", left: "rolled left", right: "rolled right", in: "rolled toward you", away: "rolled away", attack: "getup attack" };
-const OVER_WORDS = {
-  up: "Once they were up the bot played their side.",
-  "hit again": "You hit them again before they reached the floor.",
-  launched: "After the DI the bot played their side.",
-  "no floor": "They didn't land on the floor in tumble, so there was no tech.",
-  died: "They died.",
-  "lying: the getup is not scripted": "They stayed down; the bot chose the getup.",
+
+// ── training: punish practice on situations from the player's games ──
+// What the opponent does in a rep, as the server takes it (defend.di / tech / getup). in / away are
+// relative to the player.
+export const DI_OPTS = [["recorded", "As in your game"], ["none", "None"], ["in", "In"], ["away", "Away"], ["up", "Up"], ["down", "Down"], ["mix", "Mix"], ["bot", "Bot"]];
+export const TECH_OPTS = [["mix", "Mix"], ["real", "Like your games"], ["in place", "In place"], ["in", "In"], ["away", "Away"], ["miss", "No tech"], ["bot", "Bot"]];
+export const GETUP_OPTS = [["mix", "Mix"], ["stand", "Stand"], ["in", "Roll in"], ["away", "Roll away"], ["attack", "Attack"], ["bot", "Bot"]];
+export const OPT_HELP = {
+  di: { recorded: "The first hit as your opponent really held it, then mixed", mix: "A random direction on every hit", bot: "The bot's own DI" },
+  tech: { mix: "A random tech option each time they land", real: "Random, as often as your opponents picked each option in your games", bot: "The bot's own choice" },
+  getup: { mix: "A random getup after a missed tech", bot: "The bot's own choice" },
 };
-// what the opponent was told to do, in a line: "DI none; no tech, then getup attack"
-export function defendWords(d) {
-  const tech = d?.tech_name ?? "bot", di = d?.di_name ?? "recorded";
-  const getup = tech === "miss" && d.getup_name && d.getup_name !== "bot" ? `, then ${GETUP_WORDS[d.getup_name] ?? d.getup_name}` : "";
-  return `DI ${DI_WORDS[di] ?? di}; ${tech === "bot" ? "on the floor the bot decides" : (TECH_WORDS[tech] ?? tech) + getup}`;
+export const DRILL_DEFAULTS = { di: "recorded", tech: "mix", getup: "mix" };
+// stored options, made whole: {di, tech, getup}
+export function drillOptions(c) {
+  const ok = (list, v, d) => (list.some(([k]) => k === v) ? v : d);
+  return { di: ok(DI_OPTS, c?.di, DRILL_DEFAULTS.di), tech: ok(TECH_OPTS, c?.tech, DRILL_DEFAULTS.tech), getup: ok(GETUP_OPTS, c?.getup, DRILL_DEFAULTS.getup) };
 }
-// the master's tries against a scripted option, summed up: how many hit, how soon (the middle one
-// of those that hit), and the damage dealt on average. tries: [{first_hit (null: never), dealt}]
+// a getup only happens after a missed tech: with a tech that always comes out, the getup row has no say
+export const getupMatters = (o) => !["in place", "in", "away"].includes(o.tech);
+// the server's `defend` for a rep (and for the master's tries) at a deck item. air: what the item
+// says (they fall until they land, or act as soon as they can); without it the server decides.
+export function defendOf(item, o) {
+  const d = { start: item.start, di: o.di, tech: o.tech, getup: o.getup };
+  if (item.air) d.air = item.air;
+  return d;
+}
+// the same rep again: same situation, same options (a rep prepared ahead is this one)
+export const repKey = (item, o) => `${item.id}|${o.di}|${o.tech}|${o.getup}`;
+
+// "#/train/techchase?opp=FALCO&move=up+throw&only=all" -> {kind, opp, move, only, src}; "#/train/hit/<game>/<start>"
+// (one hit of one game) -> {hit: {game, start}}; null: not a drill route. `h` is the hash without "#".
+// src "pack": the situations of the bot games against `opp` (a practice pack), not the player's own.
+export function parseTrain(h) {
+  let m = h.match(/^\/train\/hit\/(\w+)\/(-?\d+)$/);
+  if (m) return { hit: { game: m[1], start: +m[2] } };
+  m = h.match(/^\/train\/([\w-]+)(?:\?(.*))?$/);
+  if (!m || m[1] === "hit") return null;
+  const q = new URLSearchParams(m[2] || "");
+  const pack = q.get("src") === "pack" && !!q.get("opp");
+  return { kind: m[1], opp: q.get("opp") || null, move: q.get("move") || null, only: q.get("only") === "all" ? "all" : "dropped", src: pack ? "pack" : null };
+}
+const trainQuery = (s) => {
+  const q = new URLSearchParams(), pack = s.src === "pack" && s.opp;
+  if (s.opp) q.set("opp", s.opp);
+  if (s.move) q.set("move", s.move);
+  if (pack) q.set("src", "pack"); else if (s.only === "all") q.set("only", "all");
+  return q;
+};
+export const trainHash = (s) => { const q = trainQuery(s).toString(); return `#/train/${s.kind}${q ? `?${q}` : ""}`; };
+export const hitHash = (game, start) => `#/train/hit/${game}/${start}`;
+export function deckUrl(s, n = 30, seed = 0) {
+  const q = new URLSearchParams({ kind: s.kind }), pack = s.src === "pack" && s.opp;
+  if (s.opp) q.set("opp", s.opp);
+  if (s.move) q.set("move", s.move);
+  if (pack) q.set("src", "pack"); else q.set("only", s.only === "all" ? "all" : "dropped");     // (a pack has no drops: all of it)
+  q.set("n", n); q.set("seed", seed);
+  return `/api/train/deck?${q}`;
+}
+
+// The situations of a drill, one after another, around again at the end. drop(id): one that can't
+// be played is taken out for good (the one after it takes its place); add(items): more from the
+// server, returns how many were new.
+export function makeDeck(items = []) {
+  const list = [...items], gone = new Set(); let at = 0;
+  return {
+    size: () => list.length,
+    at: () => at,
+    cur: () => list[at] ?? null,
+    next: () => (list.length ? list[(at + 1) % list.length] : null),
+    atEnd: () => at >= list.length - 1,
+    step: () => { if (list.length) at = (at + 1) % list.length; return list[at] ?? null; },
+    drop: (id) => { const k = list.findIndex((x) => x.id === id); if (k < 0) return; gone.add(id); list.splice(k, 1); if (k < at) at--; if (at >= list.length) at = 0; },
+    add: (more) => { const have = new Set(list.map((x) => x.id)), fresh = (more || []).filter((x) => !have.has(x.id) && !gone.has(x.id)); list.push(...fresh); return fresh.length; },
+  };
+}
+
+// what they did on the floor after a hit of the punish list, as the deck words it ("tech away",
+  // "no tech, roll in", "no tech, getup attack"); null: they never landed in tumble
+export function floorWords(m) {
+  if (m.floor === "tech roll") return `tech ${m.floor_dir || "roll"}`;
+  if (m.floor === "missed tech") return m.getup === "getup roll" ? `no tech, roll ${m.getup_dir || "?"}` : m.getup ? `no tech, ${m.getup}` : "no tech";
+  return m.floor || null;
+}
+// one hit from a game's punish list as a deck item (the game view's "Practice from this hit"). s: the
+// game's summary; conv, move: from /api/punishes. A tech chase when they landed in tumble after it.
+// (No `air`: the server decides it from the hit.)
+export function itemFromHit(game, s, conv, move) {
+  const k = conv.moves.indexOf(move), later = conv.moves.slice(k + 1), their = floorWords(move);
+  return {
+    id: `${game}:${move.script_start}`, game, start: move.script_start, kind: their ? "techchase" : "followup",
+    move: move.name, pct: move.victim_pct, opp: s?.opp?.char ?? null, opp_name: s?.opp?.char_name ?? "them", me: s?.me?.char_name ?? null,
+    stage: s?.stage ?? null, date: s?.start ?? null,
+    original: { outcome: later.length ? (move.next_true === false ? "late" : "punished") : "none", their,
+                damage_after: later.reduce((x, m) => x + (m.damage || 0), 0) },
+  };
+}
+
+const pc = (v) => `${Math.round(v * 100)}%`;
+export const count = (n) => Math.round(n).toLocaleString("en-US");
+export const KIND_NAMES = { techchase: "Tech chases", followup: "Follow-ups", missed: "Openings" };
+// a kind's card on the Train page: the player's real numbers
+export function kindHead(k) {
+  const total = k.total || 0, part = (n) => (total ? (n || 0) / total : 0);
+  const rate = k.rate ?? part(k.punished);
+  return { total, rate, text: total ? `You punished ${pc(rate)} of ${count(total)}` : "None in your games yet",
+           split: [["punished", k.punished || 0, part(k.punished)], ["late", k.late || 0, part(k.late)], ["nothing", k.none || 0, part(k.none)]] };
+}
+// what the player has practiced of a kind, in a line ("" before the first rep)
+export function practiceLine(p) {
+  if (!p || !p.reps) return "";
+  const rate = p.rate ?? (p.punished || 0) / p.reps;
+  return `Practiced: ${count(p.reps)} rep${p.reps === 1 ? "" : "s"}, ${pc(rate)} punished`;
+}
+// the drops of a kind the master usually punishes ("real drops"), found by the server in the background:
+// {real, graded, grading}. "" when nothing has been checked (and nothing is being)
+export function realLine(k) {
+  if (k?.real == null) return "";
+  if (!k.graded && !k.real) return k.grading ? "Checking which of your drops the master punishes…" : "";
+  return `${count(k.real)} real drop${k.real === 1 ? "" : "s"} found${k.grading ? " so far" : ""}`;
+}
+// what the master does in a situation (a deck item's `master`: it punished p of n tries), as the
+// target for it. "" for one not checked yet
+export function masterLine(m) {
+  if (!m || !m.n) return "";
+  const parts = [`punishes ${m.p} of ${m.n}`];
+  if (m.p && m.label) parts.push(`usually ${m.label}`);
+  if (m.p && m.dmg > 0) parts.push(`${Math.round(m.dmg)}% on average`);
+  return `Master: ${parts.join(", ")}`;
+}
+// what happened in the real game in a deck item's situation. pack: the game is a bot game (the
+// master bot played the player's side there)
+export function originalLine(o, pack = false) {
+  if (!o) return "";
+  const dmg = o.damage_after > 0 ? ` (+${Math.round(o.damage_after)}%)` : "", who = pack ? "The master bot" : "You";
+  const you = o.outcome === "punished" ? `${who} punished it${dmg}.` : o.outcome === "late" ? `${who} hit them, but late${dmg}.` : `${who} got nothing.`;
+  return o.their ? `${you} They: ${o.their}.` : you;
+}
+
+const TECH_SAID = { miss: "no tech", "in place": "tech in place", in: "tech in", away: "tech away", roll: "tech roll" };
+const GETUP_SAID = { stand: "stood up", in: "rolled in", away: "rolled away", roll: "rolled", attack: "getup attack" };
+// one thing the opponent did ({what: "di"|"tech"|"getup", choice}), in words. The server's choices:
+// di "as it happened" | "none" | "in" | ...; tech "tech in place" | "tech away" | ... | "miss";
+// getup "stand" | "getup attack" | "in" | "away" | "roll"
+export function eventWords(e) {
+  const c = String(e.choice ?? "");
+  if (e.what === "tech") return TECH_SAID[c] ?? (c.startsWith("tech") ? c : `tech ${c}`);
+  if (e.what === "getup") return GETUP_SAID[c] ?? c;
+  return `DI ${c}`;
+}
+// what they did over a rep, in a line: their DI (each different one once, in order), then the floor
+export function theirWords(events) {
+  const ev = events || [], di = [...new Set(ev.filter((e) => e.what === "di").map((e) => e.choice))];
+  const out = di.length ? [`DI ${di.slice(0, 3).join(", ")}${di.length > 3 ? "…" : ""}`] : [];
+  for (const e of ev) if (e.what !== "di") out.push(eventWords(e));
+  return out.join(" · ");
+}
+// what a rep counts under in the tally: what they did on the floor; with no floor in it, their DI
+export function theirKeys(events) {
+  const ev = events || [], floor = [...new Set(ev.filter((e) => e.what === "tech" || e.what === "getup").map(eventWords))];
+  if (floor.length) return floor;
+  const di = ev.find((e) => e.what === "di");
+  return di ? [eventWords(di)] : [];
+}
+// the session so far. reps: [{verdict, their}] -> counts, the punished share, and a row for each
+// thing they did: how often it was punished
+export function drillTally(reps) {
+  const n = reps.length, of = (v) => reps.filter((r) => r.verdict === v).length, rows = new Map();
+  for (const r of reps) for (const key of theirKeys(r.their)) {
+    const row = rows.get(key) || { key, n: 0, punished: 0 };
+    row.n++; if (r.verdict === "punished") row.punished++;
+    rows.set(key, row);
+  }
+  return { n, punished: of("punished"), late: of("late"), missed: of("missed"), gotHit: of("got hit"), rate: n ? of("punished") / n : null,
+           rows: [...rows.values()].sort((a, b) => b.n - a.n || a.key.localeCompare(b.key)) };
+}
+const VERDICTS = { punished: ["Punished", "good"], late: ["Late", "warn"], missed: ["Missed", "bad"], "got hit": ["Got hit", "bad"] };
+const fr = (v) => `${v} frame${v === 1 ? "" : "s"}`;
+// a rep's result (result.punish) for the big line: {verdict, title, cls, detail, their}
+export function verdictOf(p) {
+  if (!p) return { verdict: null, title: "Done", cls: "", detail: "", their: "" };
+  const [title, cls] = VERDICTS[p.verdict] || [String(p.verdict ?? "Done"), ""];
+  const parts = [];
+  if (p.kill) parts.push("Kill");
+  if (p.damage > 0) parts.push(`${Math.round(p.damage)}%`);
+  if (p.hits > 1) parts.push(`${p.hits} hits${p.true_hits != null && p.true_hits < p.hits ? `, ${p.true_hits} true` : ""}`);
+  if (p.verdict === "late" && p.hit_after != null) parts.push(`first hit ${fr(p.hit_after)} after you could move`);
+  if (p.verdict === "missed") parts.push(p.ended === "time" ? "Time ran out" : "They got away");
+  if (p.verdict === "got hit") parts.push("They hit you first");
+  return { verdict: p.verdict ?? null, title, cls, detail: parts.join(" · "), their: theirWords(p.their) };
+}
+
+// the master's tries against the opponent's options, summed up: how many punished, how soon (the
+// middle one of those that hit), the damage on average. tries: [{punish}]
 export function triesLine(tries) {
-  const n = tries.length, hits = tries.map((o) => o.first_hit).filter((v) => v != null).sort((a, b) => a - b);
+  const ps = tries.map((o) => o.punish || {}), n = ps.length, of = (v) => ps.filter((p) => p.verdict === v).length;
+  const hits = ps.map((p) => p.hit_after).filter((v) => v != null).sort((a, b) => a - b);
   const after = hits.length ? Math.round((hits[(hits.length - 1) >> 1] + hits[hits.length >> 1]) / 2) : null;
-  const dealt = n ? Math.round(tries.reduce((x, o) => x + (o.dealt || 0), 0) / n) : 0;
-  const fr = (v) => `${v} frame${v === 1 ? "" : "s"}`;
-  const text = n === 1 ? `${after != null ? `hit them after ${fr(after)}` : "never hit them"}, ${dealt}% dealt`
-    : `${hits.length} of ${n} hit them${after != null ? `, typically after ${fr(after)}` : ""}; ${dealt}% dealt on average`;
-  return { n, hit: hits.length, after, dealt, text };
+  const dealt = n ? Math.round(ps.reduce((x, p) => x + (p.damage || 0), 0) / n) : 0, kills = ps.filter((p) => p.kill).length;
+  const punished = of("punished"), late = of("late");
+  const one = ps[0] || {};
+  const text = n === 1
+    ? `${(VERDICTS[one.verdict]?.[0] ?? "Missed").toLowerCase()}${one.hit_after != null ? `, first hit after ${fr(one.hit_after)}` : ""}, ${dealt}%${one.kill ? ", kill" : ""}`
+    : `${punished} of ${n} punished${late ? `, ${late} late` : ""}${after != null ? `; first hit typically after ${fr(after)}` : ""}; ${dealt}% on average${kills ? `; ${kills} kill${kills === 1 ? "" : "s"}` : ""}`;
+  return { n, punished, late, after, dealt, kills, text };
 }
-// a rep's result in words. result: the live result (first_hit, dealt, took_stock); defend: the final
-// status's defend; choice: what was chosen; pick: Surprise me's pick (null with none possible).
-// {hit, head, dealt, they: [sentences]}
-export function punishOutcome(result, defend, choice, pick = null) {
-  const r = result || {}, d = defend || {}, n = r.first_hit;
-  const hit = n != null;
-  const head = hit ? `You hit them ${n} frame${n === 1 ? "" : "s"} after you could move.` : "You never hit them.";
-  const dealt = `${r.dealt != null ? `Dealt ${Math.round(r.dealt)}%` : "Dealt nothing"}${r.took_stock ? ", and took the stock" : ""}.`;
-  const tech = d.tech_name ?? "bot", floor = TECH_WORDS[tech] ?? tech;
-  const getup = tech === "miss" && d.getup_name && d.getup_name !== "bot" ? `, then ${GETUP_WORDS[d.getup_name] ?? d.getup_name}` : "";
-  const they = [];
-  if (choice?.floor === "surprise") they.push(pick ? `The surprise was: ${floor}.` : "None of the floor options can happen at this hit, so the bot decided.");
-  else they.push(`On the floor: ${floor}${getup}.`);
-  they.push(`Their DI: ${DI_WORDS[d.di_name] ?? d.di_name ?? "as it happened"}.`);
-  if (d.over && OVER_WORDS[d.over]) they.push(OVER_WORDS[d.over]);
-  return { hit, head, dealt, they };
+// The last frame worth watching of one of the master's tries (they end by themselves, each at its
+// own time, and the server doesn't say when): a moment after the last thing that happened in it.
+// j: the job ({frame: the takeover, horizon: the longest a try can be}); o: the try
+export function tryEnd(j, o) {
+  const p = o.punish || {}, last = Math.max(j.frame + (p.hit_after ?? o.first_hit ?? 0), ...(p.their || []).map((e) => e.frame));
+  return Math.min(j.frame + (j.horizon || 480), Math.max(j.frame + 120, last + 75));
+}
+// The master's tries for the list: by what the opponent did (most often first), and inside that by
+// the master's first move, the move that punished most often first; a move's best try comes first.
+// options: [{i, label, group, punish: {verdict, damage, kill, their}}]
+export function groupTries(options) {
+  const rank = (o) => { const p = o.punish || {}; return (p.verdict === "punished" ? 2000 : p.verdict === "late" ? 1000 : 0) + (p.kill ? 500 : 0) + (p.damage || 0); };
+  const by = (list, key) => { const m = new Map(); for (const o of list) { const k = key(o); if (!m.has(k)) m.set(k, []); m.get(k).push(o); } return [...m.entries()]; };
+  const share = (t) => t.filter((o) => o.punish?.verdict === "punished").length / t.length;
+  return by(options || [], (o) => theirKeys(o.punish?.their).join(", "))
+    .map(([their, tries]) => ({
+      their, tries, line: triesLine(tries),
+      groups: by(tries, (o) => o.group || o.label || "")
+        .map(([label, t]) => ({ label, tries: [...t].sort((a, b) => rank(b) - rank(a)), line: triesLine(t) }))
+        .sort((a, b) => share(b.tries) - share(a.tries) || b.line.dealt - a.line.dealt || b.tries.length - a.tries.length),
+    }))
+    .sort((a, b) => b.tries.length - a.tries.length || a.their.localeCompare(b.their));
 }

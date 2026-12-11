@@ -47,18 +47,22 @@ class LiveSession:
     """One attempt. prepare() replays to the lead-in's start; run() plays it live."""
 
     def __init__(self, cpu, slp, me, opp, moment, stretch, bot_dir, me_dir, value, iso=None, lead=60,
-                 after=180, out_dir=None, ghost=None, script=None, place=None, defend=None):
+                 after=180, out_dir=None, ghost=None, script=None, place=None, defend=None, slot=0, max_speed=None):
         """cpu: a branch.Brancher on the CPU (models). me/opp: (port, libmelee char). moment: the game
         frame the player takes over at; the attempt runs `after` frames past the stretch.
         value: drill/value.Value or None. script: {port: slp} feed these recorded inputs
         instead of the player/bot (tests). place: (at, {port: (x, y, facing, percent)}, {port: state})
         the lab: after frame `at` the fighters are put there and settle into their states
         (branch.settle_wire); the attempt starts there, with no run-up.
-        defend: dict(start, di, tech, getup, press_at, land) punish practice: after frame `start`
-        (a hit by the player, at or before the moment) the opponent follows a defender.Script, a
-        chosen DI and floor option, and the bot takes over when the script is done. Between
+        defend: punish practice (punish.spec): from frame `start` (a hit by the player, or the
+        opponent's slow move, at or before the moment) the opponent follows a defender.Defender:
+        a chosen DI on every hit, a chosen tech and getup on the floor, the bot otherwise. Between
         `start` and the moment the player's side still plays as recorded (the rest of the move
-        that hit)."""
+        that hit). The attempt ends by itself (defender.Ender) and the result says whether the
+        first hit was a punish (defender.verdict).
+        slot: which of the models' frame windows this attempt uses; two attempts alive at once (one
+        playing, the next getting ready) need different ones. max_speed: taken as measured
+        (an attempt prepared while another plays can't time the bot)."""
         self.cpu, self.slp, self.iso = cpu, str(slp), iso
         self.me, self.opp = me, opp
         self.moment, self.stretch, self.lead, self.after = int(moment), int(stretch), int(lead), int(after)
@@ -67,7 +71,10 @@ class LiveSession:
         self.bot_dir, self.me_dir, self.value = bot_dir, me_dir, value
         self.out_dir = Path(out_dir) if out_dir else None
         self.ghost, self.script, self.place = ghost, script or {}, place
-        self.defend, self.dscript = defend, None
+        self.defend, self.defender, self.slot = defend, None, int(slot)
+        self.ender = self.ptrace = None
+        if max_speed is not None:
+            self.max_speed = float(max_speed)
         if defend:
             self.start = min(self.start, int(defend["start"]) - 20)    # the lead-in shows the hit
         if place:
@@ -109,8 +116,15 @@ class LiveSession:
         return dict(state=self.state, error=self.error, result=self.result, start=self.start,
                     moment=self.moment, end=self.end, speed=self.speed, sizes=getattr(self, "sizes", None),
                     bot=Path(self.bot_dir).name if self.bot_dir else None, bot_policy=str(self.bot_dir),
-                    defend=dict(self.defend, over=self.dscript.why) if self.defend and self.dscript else self.defend,
+                    defend=self._defend_status(),
                     max_speed=getattr(self, "max_speed", 1.0), unsettled=getattr(self, "unsettled", []))
+
+    def _defend_status(self):
+        if not self.defend:
+            return None
+        d = {k: v for k, v in self.defend.items() if k not in ("weights", "first_di", "edge")}
+        d["events"] = list(self.defender.events) if self.defender else []
+        return d
 
     def _set(self, state, **kw):
         self.state = state
@@ -152,31 +166,34 @@ class LiveSession:
             self.scripts = {port: recorded(s)[0] for port, s in self.script.items()}
             self.Pad, self.pad_from_pre, self.prev_from = Pad, pad_from_pre, prev_from_controller
             if self.defend:
-                from defender import Script, View
+                from defender import Defender, Ender, Trace, View
                 d = self.defend
                 self.View = View
-                self.dscript = Script(Pad, di=d.get("di") or "none", tech=d.get("tech") or "miss", getup=d.get("getup"),
-                                      press_at=d.get("press_at"), land=d.get("land"), di_only=bool(d.get("di_only")))
+                self.defender = Defender(Pad, di=d["di"], tech=d["tech"], getup=d["getup"], air=d["air"],
+                                         first_di=d.get("first_di"), weights=d.get("weights"), edge=d.get("edge"),
+                                         seed=d.get("seed"))
+                self.ender, self.ptrace = Ender(), Trace()
             # the two sides' models: the bot decides; the player's own model only keeps a window of
             # frames, for the value model's read at the end of the stretch
             self.sides = {}
             for port, d in ((self.opp[0], self.bot_dir), (self.me[0], self.me_dir)):
                 m, cfg, ctx = self.cpu.model(d)
-                pol = self.cpu.policy(d, 1, 0 if port == self.opp[0] else 1)
+                pol = self.cpu.policy(d, 1, 2 * self.slot + (0 if port == self.opp[0] else 1))
                 pol.reset([0])
                 self.sides[port] = dict(model=m, ctx=ctx, pol=pol, build=builds[port])
             # how fast the bot decides here: the game can't run faster than that
             bot = self.sides[self.opp[0]]
-            mock = {k: v[0, -1].numpy()[None] for k, v in bot["pol"].buf.items() if k != "self_controller"}
-            ts = []
-            for _ in range(12):
-                t = time.perf_counter()
-                bot["pol"].step(mock)
-                ts.append(time.perf_counter() - t)
-            bot["pol"].reset([0])
-            p90 = sorted(ts[2:])[int(0.9 * (len(ts) - 2))]
-            self.bot_ms = round(1000 * p90, 1)
-            self.max_speed = 1.0 if p90 < 0.0125 else round(max(0.25, 0.0125 / p90), 2)
+            if getattr(self, "max_speed", None) is None:
+                mock = {k: v[0, -1].numpy()[None] for k, v in bot["pol"].buf.items() if k != "self_controller"}
+                ts = []
+                for _ in range(12):
+                    t = time.perf_counter()
+                    bot["pol"].step(mock)
+                    ts.append(time.perf_counter() - t)
+                bot["pol"].reset([0])
+                p90 = sorted(ts[2:])[int(0.9 * (len(ts) - 2))]
+                self.bot_ms = round(1000 * p90, 1)
+                self.max_speed = 1.0 if p90 < 0.0125 else round(max(0.25, 0.0125 / p90), 2)
             # every frame runs on the seed the recording holds for it (seeds.py)
             self.sim, self.seed_of = open_sim(self.slp, seeds, iso=self.iso)
             self.parser = SlippiParser(self.slp)
@@ -281,7 +298,9 @@ class LiveSession:
             period = 1.0 / (60.0 * self.speed)
             t_next = time.perf_counter()
             vfeat, written = None, None
-            handed = False      # the opponent's last pad came from the defender script, not the bot
+            handed = False      # the opponent's last pad came from the defender, not the bot
+            tech = None         # punish practice: each port's forced tech choice, sent with the pads
+            n_ev = 0
             while self.cur.index < self.end and not self._stop.is_set():
                 f = written = self.cur.index
                 # this frame's events, as the .slp has them, to the page
@@ -293,14 +312,22 @@ class LiveSession:
                     self._push(gs)
                     self.latch = 0
                     wire = bytearray(self.rec(f + 1))
-                    if self.dscript is not None and f >= self.defend["start"]:
-                        wire[8 * op:8 * op + 8] = self.dscript.pad(f, self.View.of(self.cur.post[(op, 0)])).pack()
+                    if self.defender is not None and f >= self.defend["start"]:
+                        dpad, tb = self.defender.step(f, self.View.of(self.cur.post[(op, 0)]), self.View.of(self.cur.post[(mp, 0)]))
+                        tech = [tb if q == op else 0 for q in range(4)]
+                        if dpad is not None:
+                            wire[8 * op:8 * op + 8] = dpad.pack()
                 else:
                     dpad = None
-                    if self.dscript is not None and not self.dscript.done:
-                        dpad = self.dscript.pad(f, self.View.of(self.cur.post[(op, 0)]))
-                        if self.dscript.done:
-                            dpad = None            # the script is over: the bot decides this frame
+                    if self.defender is not None:
+                        vo, vm = self.View.of(self.cur.post[(op, 0)]), self.View.of(self.cur.post[(mp, 0)])
+                        self.ptrace.add(f, vm, vo)
+                        if self.ender.step(vm, vo):
+                            break
+                        dpad, tb = self.defender.step(f, vo, vm)
+                        tech = [tb if q == op else 0 for q in range(4)]
+                        if len(self.defender.events) != n_ev:
+                            n_ev = len(self.defender.events)
                             self._emit("s", self.status())
                     if dpad is None and (f == self.moment or handed):
                         handed = False
@@ -348,7 +375,7 @@ class LiveSession:
                             p = dataclasses.replace(p, button=p.button | self.latch)
                             self.latch = 0
                     wire[8 * mp:8 * mp + 8] = p.pack()
-                fr = self.sim.step(bytes(wire), self.seed_of(f + 1))
+                fr = self.sim.step(bytes(wire), self.seed_of(f + 1), tech=tech)
                 if fr is None:
                     break
                 self.cur = fr
@@ -429,7 +456,14 @@ class LiveSession:
         bot = sorted(self.timing["bot_ms"])
         # punish practice reads these: when the opponent was first hit after the moment, and a stock
         hits = [i for i, (a, b) in enumerate(zip(snaps, snaps[1:])) if b[op][0] > a[op][0]]
-        self.result = dict(expected=expected, realized=round(realized, 1), frames=len(snaps),
+        punish = None
+        if self.defender is not None:
+            from defender import verdict
+            if self.ptrace.opp:
+                self.defender.settle(self.ptrace.opp[-1])
+            punish = verdict(self.ptrace, self.defender.events)
+            punish["ended"] = self.ender.why or ("you were hit" if len(snaps) > 1 and snaps[-1][mp][1] < snaps[0][mp][1] else "time")
+        self.result = dict(expected=expected, realized=round(realized, 1), frames=len(snaps), punish=punish,
                            first_hit=hits[0] + 1 if hits else None, hits=len(hits),
                            took_stock=any(b[op][1] < a[op][1] for a, b in zip(snaps, snaps[1:])),
                            dealt=round(whole(op), 1), taken=round(whole(mp), 1),

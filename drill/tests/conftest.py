@@ -159,7 +159,8 @@ class Server:
         self.log = self.home / "server.log"
         # HF_HUB_OFFLINE: a fresh home would otherwise fetch the model list (and review models this
         # checkout lacks) from Hugging Face on every start; the tests use the models already here
-        e = dict(os.environ, COACH_HOME=str(self.home), HF_HUB_OFFLINE="1", **(env or {}))
+        # DRILL_GRADE=0: no background grading of practice situations (it would run beside the tests)
+        e = dict(os.environ, COACH_HOME=str(self.home), HF_HUB_OFFLINE="1", DRILL_GRADE="0", **(env or {}))
         e.pop("DRILL_HOME", None)
         dev = os.environ.get("DRILL_TEST_DEVICE")
         # DRILL_TEST_ROOT: start another checkout's server (to see a test fail on the code before a fix)

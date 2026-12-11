@@ -168,9 +168,10 @@ class Brancher:
         force: (port, slp, n), or a list of them (both sides): for the first n live frames, that side presses exactly what it pressed
         in `slp` (a try, or the real game) from frame F on; its model then takes over, with the forced
         inputs in its controller history. Used to test one option against many opponent responses.
-        defend: (port, dict(start, di, tech, getup, press_at, land, di_only)): punish practice. After
-        frame `start` (at or before F) that side follows a defender.Script, a chosen DI and floor
-        option, in every try; its model takes over when the script is done."""
+        defend: (port, punish.spec's dict): punish practice. From frame `start` (at or before F)
+        that side follows a defender.Defender in every try: a chosen DI on every hit, a chosen
+        tech and getup on the floor, its model otherwise. Each try ends by itself (defender.Ender)
+        and carries `punish` (defender.verdict)."""
         import torch
         from inference_utils import build_frame, build_frame_p2
         from rlvr.sim.batch import pads_from_indices
@@ -223,25 +224,29 @@ class Brancher:
         compare = not pads_slp
         parser0 = SlippiParser(slp)
 
-        scripts, dport, dstart = None, None, None
+        scripts, dport, dstart, aport = None, None, None, None
         if defend:
-            from defender import Script, View
+            from defender import Defender, Ender, Trace, View, verdict
             dport, d = int(defend[0]), defend[1]
             dstart = int(d["start"])
-            scripts = [Script(Pad, di=d.get("di") or "none", tech=d.get("tech") or "miss", getup=d.get("getup"),
-                              press_at=d.get("press_at"), land=d.get("land"), di_only=bool(d.get("di_only")))
-                       for _ in range(k)]
+            aport = next(q for q in range(4) if q != dport and (-123, q, 0) in pre)
+            scripts = [Defender(Pad, di=d["di"], tech=d["tech"], getup=d["getup"], air=d["air"], first_di=d.get("first_di"),
+                                weights=d.get("weights"), edge=d.get("edge"), seed=None if d.get("seed") is None else d["seed"] + i)
+                       for i in range(k)]
+            enders, traces = [Ender() for _ in range(k)], [Trace() for _ in range(k)]
 
         def scripted(i, fr, wire):
-            """`wire` with the defender's pad for the frame after `fr`, while its script runs."""
-            if scripts is None or fr.index < dstart or scripts[i].done:
-                return wire, False
-            dp = scripts[i].pad(fr.index, View.of(fr.post[(dport, 0)]))
-            if scripts[i].done and fr.index >= F:
-                return wire, False                    # over: the model's pad stands
+            """(`wire` with the defender's pad for the frame after `fr` when it has one, whether it
+            had one, each port's forced tech choice)."""
+            if scripts is None or fr.index < dstart:
+                return wire, False, None
+            dp, tb = scripts[i].step(fr.index, View.of(fr.post[(dport, 0)]), View.of(fr.post[(aport, 0)]))
+            tech = [tb if q == dport else 0 for q in range(4)]
+            if dp is None:
+                return wire, False, tech
             w = bytearray(wire)
             w[8 * dport:8 * dport + 8] = dp.pack()
-            return bytes(w), True
+            return bytes(w), True, tech
 
         settle = {int(q): st for q, st in (place[2] if place and len(place) > 2 and not pads_slp else {}).items()
                   if st in SETTLE}
@@ -285,7 +290,8 @@ class Brancher:
                             n += 1
                         break
                 else:
-                    fr = sims[i].step(scripted(i, fr, rec_pads(fr.index + 1))[0], nxt)
+                    w, _, tech = scripted(i, fr, rec_pads(fr.index + 1))
+                    fr = sims[i].step(w, nxt, tech=tech)
             cur[i] = fr
 
         def prefix_thread(i):
@@ -357,11 +363,13 @@ class Brancher:
                     break
                 fw[st_] = pad_from_pre(fpre[key]).pack()
         feats_v = {}
+        over = set()                          # punish practice: tries that have ended
         gss = gs_F
         for step in range(horizon):
             if writers:
                 for i in range(k):
-                    writers[i].add(cur[i])
+                    if i not in over:
+                        writers[i].add(cur[i])
             pads = [bytearray(b"".join(Pad().pack() for _ in range(4))) for _ in range(k)]
             for s in sides:
                 feats = {}
@@ -379,15 +387,23 @@ class Brancher:
                 for i in range(k):
                     fw = fwires.get(s["port"], {})
                     pads[i][8 * s["port"]:8 * s["port"] + 8] = fw[step] if step in fw else wire[i].tobytes()
-            live = [i for i in range(k) if not sims[i].done]
-            by_script = set()
+            if scripts is not None:           # punish practice: a try is over when the punish is
+                for i in range(k):
+                    if i in over or sims[i].done:
+                        continue
+                    vm, vo = View.of(cur[i].post[(aport, 0)]), View.of(cur[i].post[(dport, 0)])
+                    traces[i].add(cur[i].index, vm, vo)
+                    if enders[i].step(vm, vo):
+                        over.add(i)
+            live = [i for i in range(k) if not sims[i].done and i not in over]
+            by_script, techs = set(), {}
             for i in live:
-                w, on = scripted(i, cur[i], bytes(pads[i]))
+                w, on, techs[i] = scripted(i, cur[i], bytes(pads[i]))
                 if on:
                     pads[i] = bytearray(w)
                     by_script.add(i)
             for i in live:
-                sims[i].send(bytes(pads[i]), seed_of(cur[i].index + 1))
+                sims[i].send(bytes(pads[i]), seed_of(cur[i].index + 1), tech=techs[i])
             for i in live:
                 fr = sims[i].recv()
                 if fr is None:
@@ -420,6 +436,10 @@ class Brancher:
                     lastFrame=int(cur[i].index) - 1 if cur[i] is not None else F, playedOn="mimic-coach"))
                 r["slp"] = str(p)
             first, last = r["frames"][0], r["frames"][-1]
+            if scripts is not None:
+                if traces[i].opp:
+                    scripts[i].settle(traces[i].opp[-1])
+                r["punish"] = dict(verdict(traces[i], scripts[i].events), ended=enders[i].why or "time")
             r["outcome"] = {}
             for p, _ in players:
                 pct = [f[p][5] for f in r["frames"]]

@@ -341,12 +341,15 @@ class Library:
     def _scan(self, folder):
         try:
             files = sorted(Path(folder).rglob("*.slp"), key=lambda p: p.name, reverse=True)
+            # practice packs (packs.py): games the bots played under the player's code, for practice
+            # situations against characters the player has few games against
+            packs = [p for p in (HOME / "packs").glob("*_vs_*/*.slp")] if (HOME / "packs").is_dir() else []
             games = []
-            for p in files:
+            for p in files + packs:
                 h = self.header(p)
                 if "error" in h:
                     continue
-                games.append(dict(id=gid(p), path=str(p), **h))
+                games.append(dict(id=gid(p), path=str(p), **(dict(pack=True) if p in packs else {}), **h))
             games.sort(key=lambda g: g.get("start") or "", reverse=True)
             with self.lock:
                 self.games, self.by_id = games, {g["id"]: g for g in games}
@@ -402,7 +405,7 @@ def summary(game, me_code, sim=False):
             res = "win" if pm == 0 else "loss"
     return dict(id=game["id"], start=game.get("start"), frames=game.get("frames"), stage=game["stage"],
                 me=me, opp=opp, result=res, players=pl, unsupported=support(game, me_code),
-                reviewable=bool(me and value_path(me["char"])),
+                reviewable=bool(me and value_path(me["char"])), pack=bool(game.get("pack")),
                 opp_own_model=bool(opp and own_model(opp)),
                 file=os.path.basename(game["path"]), **(dict(sim_note=sim_note(game["path"])) if sim else {}))
 
@@ -526,6 +529,7 @@ def policy_sha1(pdir):
 
 
 WATCH = 180   # frames a try runs after the decision, for watching (3 s)
+PUNISH_CAP = 480   # frames a punish practice rep (or a master's try at one) runs at most (it ends by itself before)
 
 
 def stretch_of(wait):
@@ -565,7 +569,8 @@ class Jobs:
         jid = uuid.uuid4().hex[:12]
         self.jobs[jid] = dict(id=jid, kind=kind, state="queued", progress=0.0, game=game["id"], started=time.time(), **kw)
         self._n += 1
-        self.q.put((1 if kw.get("review") else 0, self._n, jid, game, an))
+        # the player's own requests, then reviews, then grading practice situations (App._grade_loop)
+        self.q.put((2 if kw.get("grade") else 1 if kw.get("review") else 0, self._n, jid, game, an))
         return self.jobs[jid]
 
     def cancel(self, jid):
@@ -585,8 +590,8 @@ class Jobs:
     def progress(self, job, scale=None):
         """The rollout's per-frame callback: records progress, and stops a cancelled job."""
         def cb(f):
-            if job.get("cancel"):
-                raise Cancelled()
+            if job.get("cancel") or (job.get("grade") and self.urgent()):
+                raise Cancelled()       # (grading gives way to anything the player asks for)
             job["progress"] = round(scale(f) if scale else f, 3)
             self.hold_for_live(job)
         return cb
@@ -759,13 +764,15 @@ class Jobs:
         from value import score
         frame, k, horizon = job["frame"], job["k"], job["horizon"]
         me, opp = an["me"], an["opp"]
-        out_dir = None if job.get("review") else HOME / "branches" / jid
+        out_dir = None if job.get("review") or job.get("grade") else HOME / "branches" / jid
         if out_dir:
             out_dir.mkdir(parents=True, exist_ok=True)
         pol = {me["port"]: policy_dir(me["char"]), opp["port"]: opp_policy(opp)}
         V = self.value(me["char"])
         pt = point_at(an["points"], frame)
         s_ = 60 if job.get("defend") else stretch_of(pt["wait"] if pt else 40)
+        if job.get("defend") and horizon == 0:
+            horizon = job["horizon"] = PUNISH_CAP
         if horizon <= 0:         # auto: the decision (its stretch) and 2 s after it to watch;
             horizon = s_ + (WATCH if horizon == 0 else 1)   # -1: only what the score needs (review)
             job["horizon"] = horizon
@@ -787,6 +794,9 @@ class Jobs:
                      stocks_taken=oc[op]["stocks_lost"], stocks_lost=oc[mp]["stocks_lost"])
             # (punish practice reads this) the frame, counted from the moment, the opponent was first hit on
             o["first_hit"] = next((n + 1 for n, (a_, b_) in enumerate(zip(fr, fr[1:])) if b_[op][5] > a_[op][5]), None)
+            o["frames"] = len(fr)          # (tries have different lengths in punish practice)
+            if ro.get("punish"):
+                o["punish"] = ro["punish"]
             if q is not None and len(fr) > s_:
                 seg = fr[:s_ + 1]
                 d = lambda pp: float(np.clip(np.diff([f[pp][5] for f in seg]), 0, None).sum())
@@ -1189,10 +1199,104 @@ class App:
             s.state in ("preparing", "live") or (s.state == "ready" and time.time() - getattr(s, "ready_at", 0) < 120)
             for s in list(self.live.values()))
         self.scripted_player = False                          # --scripted-player (tests)
+        import practice
+        self.train = practice.Index(HOME)                        # punish practice: situations in every game, reps done
+        self.live_slot = 0
+        threading.Thread(target=self._index_loop, daemon=True).start()
+        threading.Thread(target=self._grade_loop, daemon=True).start()
         self.device_note = None                               # why the models are on the processor, if they are
         self.jobs.iso_path = self.iso_path if self.iso else None
         self.lib.rescan(self.cfg["replay_dir"])
         threading.Thread(target=sync_coach_values, daemon=True).start()
+
+    def _index_loop(self):
+        """Keep the practice index in step with the library: (re)index after every scan."""
+        seen = None
+        while True:
+            time.sleep(1.0)
+            try:
+                if self.lib.scanning or not self.lib.games:
+                    continue
+                me = self.me()
+                self._scan_packs()
+                key = (self.lib.scanned_dir, len(self.lib.games), me)
+                if key == seen or me is None:
+                    continue
+                paths = [g["path"] for g in self.lib.games
+                         if len(g["players"]) == 2 and any(pl.get("code") == me for pl in g["players"])]
+                self.train.build(paths, me, jobs=4, packs=[g["path"] for g in self.lib.games if g.get("pack")])
+                seen = key
+            except Exception:
+                traceback.print_exc()
+
+    def _grade_loop(self):
+        """Have the master try the practice situations the player didn't punish, one at a time while
+        nothing else is going on, and keep how often it punishes each (practice.Index.set_grade): the
+        decks then lead with the real drops. Only with the models on the GPU, never beside live play
+        or the player's requests, and up to practice.GRADE_CAP situations per kind."""
+        import practice
+        import statistics
+        if str(self.jobs.device) != "cuda" or self.cfg.get("grade") is False or os.environ.get("DRILL_GRADE") == "0":
+            return
+        ids, n_games = {}, None
+        while True:
+            time.sleep(0.3)
+            try:
+                st = self.train.stats()
+                if not st["ready"] or self.jobs.live_active() or not self.jobs.q.empty() or self.lib.scanning:
+                    time.sleep(1.0)
+                    continue
+                if n_games != len(self.lib.games):
+                    ids, n_games = {g["path"]: g for g in self.lib.games}, len(self.lib.games)
+                me = self.me()
+                nxt = self.train.next_ungraded(lambda path: path in ids and not support(ids[path], me) and not sim_note(path))
+                if nxt is None:
+                    time.sleep(20.0)
+                    continue
+                row, it = nxt
+                g = ids[row["path"]]
+                try:
+                    an = analyse(g, me)
+                    defend, frame = self.spec(g, an, dict(start=it["start"], air=practice.KINDS[it["kind"]]["air"]))
+                except Exception as e:
+                    self.train.set_grade(row["path"], it["start"], dict(error=str(e)[:120]))
+                    continue
+                job = self.jobs.submit("branch", g, an, frame=max(0, min(frame, an["last"] - 2)), k=8, horizon=0,
+                                       defend=defend, grade=True)
+                while job["state"] not in ("done", "error", "cancelled"):
+                    time.sleep(0.05)
+                self.jobs.jobs.pop(job["id"], None)
+                if job["state"] == "error":
+                    self.train.set_grade(row["path"], it["start"], dict(error=str(job.get("error"))[:120]))
+                elif job["state"] == "done":
+                    ps = [(o["punish"], practice.punish_path(o["label"])) for o in job["options"] if o.get("punish")]
+                    good = [(p_, grp) for p_, grp in ps if p_["verdict"] == "punished"]
+                    label = collections.Counter(grp for _, grp in good).most_common(1)[0][0] if good else None
+                    self.train.set_grade(row["path"], it["start"], dict(
+                        p=len(good), n=len(ps), hit=sum(p_["hits"] > 0 for p_, _ in ps),
+                        dmg=round(statistics.mean(p_["damage"] for p_, _ in ps), 1),
+                        hits=round(statistics.mean(p_["hits"] for p_, _ in ps), 1), kills=sum(p_["kill"] for p_, _ in ps),
+                        first=int(statistics.median(p_["hit_after"] for p_, _ in good)) if good else None, label=label))
+            except Exception:
+                traceback.print_exc()
+                time.sleep(5.0)
+
+    def _scan_packs(self):
+        """New practice-pack games (packs.py may be making them right now) join the library."""
+        d = HOME / "packs"
+        n = len(list(d.glob("*_vs_*/*.slp"))) if d.is_dir() else 0
+        if n != getattr(self, "_n_packs", None) and not self.lib.scanning:
+            if getattr(self, "_n_packs", None) is not None or n != sum(1 for g in self.lib.games if g.get("pack")):
+                self.lib.rescan(self.cfg["replay_dir"])
+            self._n_packs = n
+
+    def spec(self, g, an, d):
+        """punish.spec for a request's `defend` (raises ValueError with a sentence)."""
+        import punish
+        opp = next((r["opp"] for r in [self.train.rows.get(g["path"]) or {}] if r.get("opp")), None)
+        return punish.spec(g, an["me"]["port"], an["opp"]["port"], int(d["start"]), d.get("di") or "recorded",
+                           d.get("tech") or "mix", d.get("getup") or "mix", d.get("air"),
+                           weights=self.train.weights(opp) if opp and "real" in (d.get("tech"), d.get("getup")) else None)
 
     def cpu_models(self):
         """Models on the CPU for live play (the GPU may be training)."""
@@ -1208,12 +1312,18 @@ class App:
             self.cpu_values[char] = load_value(char, "cpu")
         return self.cpu_values[char]
 
-    def start_live(self, g, an, frame, speed=1.0, lab=None, lead=60, script=None, defend=None):
+    def start_live(self, g, an, frame, speed=1.0, lab=None, lead=60, script=None, defend=None, keep=None):
         """lead: frames of the real game before the moment (practice reps after the first use less).
         script: {port: slp} that side presses these recorded inputs (tests, --scripted-player).
-        defend: punish practice, the opponent's scripted DI and floor option (punish.spec)."""
+        defend: punish practice, the opponent's options (punish.spec).
+        keep: a session id that goes on (the rep being played) while this one gets ready."""
         from live import LiveSession
-        for old in list(self.live.values()):          # one at a time
+        kept = self.live.get(keep) if keep else None
+        if kept is not None and kept.state not in ("preparing", "ready", "live"):
+            kept = None
+        for old in list(self.live.values()):          # one at a time (and the one kept)
+            if old is kept:
+                continue
             old.stop()
             th = getattr(old, "thread", None)          # (both use the same CPU models' frame windows)
             if th is not None:
@@ -1223,14 +1333,19 @@ class App:
         while len(self.attempts) > 50:
             self.attempts.pop(next(iter(self.attempts)))
         self.live.clear()
+        if kept is not None:
+            self.live[kept.id] = kept
+        self.live_slot = 1 - kept.slot if kept is not None else 0
         me, opp = an["me"], an["opp"]
         pt = point_at(an["points"], frame)
         bot, kind = live_policy(opp["char"])
         sid = uuid.uuid4().hex[:12]
         sess = LiveSession(self.cpu_models(), g["path"], (me["port"], me["char"]), (opp["port"], opp["char"]),
                            frame, 60 if defend else stretch_of(pt["wait"] if pt and not lab else 40), bot, policy_dir(me["char"]),
-                           self.cpu_value(me["char"]), iso=self.iso_path if self.iso else None, lead=lead, after=WATCH,
-                           out_dir=HOME / "live" / sid, script=script, defend=defend,
+                           self.cpu_value(me["char"]), iso=self.iso_path if self.iso else None, lead=lead,
+                           after=PUNISH_CAP - 60 if defend else WATCH,
+                           out_dir=HOME / "live" / sid, script=script, defend=defend, slot=self.live_slot,
+                           max_speed=getattr(kept, "max_speed", None) if kept is not None else None,
                            place=(int(lab["at"]), {int(q): tuple(map(float, x)) for q, x in lab["place"].items()},
                                   lab.get("states") or {}) if lab else None)
         sess.id, sess.bot_kind, sess.game = sid, kind, g["id"]
@@ -1244,6 +1359,12 @@ class App:
                 sess.run()
             except Exception:
                 traceback.print_exc()
+            pun = (sess.result or {}).get("punish")
+            if pun and defend:                  # the practice log (the Train page's "your practice")
+                self.train.log(dict(game=g["id"], start=defend["start"], kind=defend["kind"], move=defend["move"],
+                                    opp=opp["char"], di=defend["di"], tech=defend["tech"], getup=defend["getup"],
+                                    verdict=pun["verdict"], damage=pun["damage"], hits=pun["hits"], kill=pun["kill"],
+                                    their=[e["choice"] for e in pun["their"] if e["what"] != "di"]))
         sess.thread = threading.Thread(target=work, daemon=True)
         sess.thread.start()
         return sess
@@ -1387,7 +1508,8 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/status":
             import torch
             return self.send_json(dict(replay_dir=a.cfg["replay_dir"], replay_dir_exists=Path(a.cfg["replay_dir"]).is_dir(),
-                                       me=a.me(), codes=a.lib.codes(), games=len(a.lib.games), scanning=a.lib.scanning,
+                                       me=a.me(), codes=a.lib.codes(), games=sum(1 for g in a.lib.games if not g.get("pack")),
+                                       scanning=a.lib.scanning,
                                        gpu=torch.cuda.is_available() and a.jobs.device != "cpu",
                                        device=a.jobs.device, device_note=a.device_note,
                                        sim=dict(ok=sim_note() is None, note=sim_note() or old_sim_note()),
@@ -1425,7 +1547,7 @@ class Handler(BaseHTTPRequestHandler):
             me = a.me()
             return self.send_json(dict(me=me, scanning=a.lib.scanning,
                                        games=[summary(g, me) for g in a.lib.games
-                                              if any(pl.get("code") == me for pl in g["players"])]))
+                                              if any(pl.get("code") == me for pl in g["players"]) and not g.get("pack")]))
         m = re.fullmatch(r"/api/game/(\w+)(/replay\.slp)?", p)
         if m:
             g = a.lib.by_id.get(m.group(1))
@@ -1438,6 +1560,27 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(dict(summary=s))
             an = analyse(g, a.me())
             return self.send_json(dict(summary=s, **{k: v for k, v in an.items() if not k.startswith("_")}))
+        if p == "/api/train":
+            return self.send_json(a.train.stats())
+        if p == "/api/train/deck":
+            q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+            me = a.me()
+            ids = {g["path"]: g for g in a.lib.games}
+            old_sim = bool(old_sim_note())
+
+            def usable(path):
+                g = ids.get(path)
+                if g is None or support(g, me):
+                    return False
+                return not (old_sim and tuple(int(x) for x in g["version"].split(".")) >= (3, 20, 0))
+            try:
+                n, seed = max(1, min(200, int(q.get("n", 30)))), (int(q["seed"]) if q.get("seed") else None)
+            except ValueError:
+                return self.send_json(dict(error="Bad deck request."), 400)
+            return self.send_json(a.train.deck(lambda path: ids[path]["id"] if path in ids else None, kind=q.get("kind") or None,
+                                               opp=q.get("opp") or None, move=q.get("move") or None,
+                                               only=q.get("only") or "dropped", n=n, seed=seed, usable=usable,
+                                               pack=q.get("src") == "pack"))
         m = re.fullmatch(r"/api/punishes/(\w+)", p)
         if m:
             g = a.lib.by_id.get(m.group(1))
@@ -1540,14 +1683,11 @@ class Handler(BaseHTTPRequestHandler):
             an = analyse(g, a.me())
             defend = None
             if b.get("defend"):
-                # punish practice: the master's tries against the same scripted DI and floor option
-                import punish
-                d = b["defend"]
+                # punish practice: the master's tries against the same opponent options
                 try:
-                    defend, frame = punish.spec(g, an["me"]["port"], an["opp"]["port"], int(d["start"]), d.get("di", "recorded"),
-                                                d.get("tech", "bot"), d.get("getup"))
-                except ValueError as e:
-                    return self.send_json(dict(error=str(e)), 400)
+                    defend, frame = a.spec(g, an, b["defend"])
+                except (ValueError, KeyError, TypeError) as e:
+                    return self.send_json(dict(error=str(e) if isinstance(e, ValueError) else "Bad practice request."), 400)
             else:
                 frame = int(b["frame"])
             frame = max(0, min(frame, an["last"] - 2))
@@ -1576,16 +1716,17 @@ class Handler(BaseHTTPRequestHandler):
                     script = {an["me"]["port"]: str(hit)}
             defend = None
             if b.get("defend") and not lab:
-                # punish practice: the opponent's DI and floor option after one of your hits
-                import punish
-                d = b["defend"]
+                # punish practice: the opponent's DI, tech and getup from one of your hits (or their slow move) on
                 try:
-                    defend, frame = punish.spec(g, an["me"]["port"], an["opp"]["port"], int(d["start"]), d.get("di", "recorded"),
-                                                d.get("tech", "bot"), d.get("getup"))
-                except ValueError as e:
-                    return self.send_json(dict(error=str(e)), 400)
+                    defend, frame = a.spec(g, an, b["defend"])
+                except (ValueError, KeyError, TypeError) as e:
+                    return self.send_json(dict(error=str(e) if isinstance(e, ValueError) else "Bad practice request."), 400)
                 lead = max(lead, frame - defend["start"] + 30)
-            sess = a.start_live(g, an, frame, lab=lab, lead=lead, script=script, defend=defend)
+                if a.scripted_player and script is None:
+                    # testing without a controller: your side presses what you pressed in the real game
+                    script = {an["me"]["port"]: g["path"]}
+            sess = a.start_live(g, an, frame, lab=lab, lead=lead, script=script, defend=defend,
+                                keep=b.get("keep") if isinstance(b.get("keep"), str) else None)
             return self.send_json(dict(sess.status(), id=sess.id, bot_kind=sess.bot_kind))
         m = re.fullmatch(r"/api/live/(\w+)/(pad|go|stop)", p)
         if m:
@@ -1645,7 +1786,7 @@ class Handler(BaseHTTPRequestHandler):
             b = self.body()
             me = a.me()
             char = b.get("char")
-            games = [g for g in a.lib.games if not support(g, me)
+            games = [g for g in a.lib.games if not support(g, me) and not g.get("pack")
                      and any(pl.get("code") == me and (not char or pl["char_name"] == char) and value_path(pl["char"])
                              for pl in g["players"])][:int(b.get("n", 40))]
             if not games:

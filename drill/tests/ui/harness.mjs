@@ -87,7 +87,8 @@ export async function startServer({ replays = findReplays(), config = {}, args =
   const dev = env.DRILL_TEST_DEVICE || (spawnSync("nvidia-smi", ["-L"]).status === 0 ? "cuda" : "cpu");
   const device = ["--device", dev];
   const proc = spawn("python3", [path.join(ROOT, "drill/serve.py"), "--port", "0", "--scripted-player", ...device, ...args],
-    { cwd: ROOT, env: { ...env, COACH_HOME: path.join(home, "home"), PYTHONUNBUFFERED: "1", HF_HUB_OFFLINE: env.HF_HUB_OFFLINE ?? "1" }, stdio: ["ignore", "pipe", "pipe"] });
+    { cwd: ROOT, env: { ...env, COACH_HOME: path.join(home, "home"), PYTHONUNBUFFERED: "1", HF_HUB_OFFLINE: env.HF_HUB_OFFLINE ?? "1",
+             DRILL_GRADE: env.DRILL_GRADE ?? "0" }, stdio: ["ignore", "pipe", "pipe"] });
   let out = "";
   const logPath = log || path.join(home, "server.log");
   const logFd = fs.openSync(logPath, "w");

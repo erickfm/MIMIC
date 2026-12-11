@@ -17,9 +17,10 @@ port with a temporary `COACH_HOME` and copies of a few replays, and is stopped a
 | `test_serve_units.py` | `drill/serve.py`: GPU-or-processor choice, which games can be reviewed, summaries, config, ISO reader, value-model/policy match, the job queue; library scan on real replays | replays for 5 tests |
 | `test_live_units.py` | `drill/live.py` session state, the prefix the page loads, the frame stream; lab settle step | nothing |
 | `test_api.py` | every HTTP route on a real server: status, games, state, branch, cancel, live (lead, follow, speeds, lab, stream), test, earlier, lab, review, patterns, rescan, config; bad requests; several requests at once; start and end of a game | sim, models, replays |
-| `test_defender_units.py` | `drill/defender.py`'s script (DI through hitlag, the tech press and direction, getups, when it hands over to the bot) and `drill/punish.py`'s options | nothing |
-| `test_punish.py` | punish practice on a real server: `/api/punishes`, a live attempt where the opponent takes each scripted floor option, DI only, refused options | sim, models, replays |
-| `test_js.py` | runs `js/*.test.mjs` (page logic, controllers) and `ui/ui.test.mjs` (the page in headless Chrome) | node; for the UI: Chrome, sim, replays |
+| `test_defender_units.py` | `drill/defender.py` (the practice opponent: DI on every hit, the forced tech, getups, when the bot plays; the verdict; when a rep ends), `drill/punish.py`'s options, `drill/practice.py` (situations, stats, decks, the practice log) | nothing |
+| `test_punish.py` | punish practice on a real server: `/api/punishes`, a rep against each tech option ending by itself with a verdict, bad requests, the master's tries, `/api/train` and decks, preparing the next rep while one is alive | sim, models, replays |
+| `test_packs.py` | `drill/packs.py` (the template with a new opponent, the code list carried into a written game, picking templates) and pack games in `drill/practice.py` (kept out of the player's numbers, their own decks, never graded) | nothing |
+| `test_js.py` | runs `js/*.test.mjs` (page logic incl. training: options, routes, the deck, verdicts and tallies in words; controllers) and `ui/ui.test.mjs` (the page in headless Chrome: the Train front page on a stubbed `/api/train`, the drill screen's reps, options, Show me and skipping on the real server, the library, the game view, the lab) | node; for the UI: Chrome, sim, replays |
 
 Markers: `slow`, `sim` (the native sim and `melee.iso`), `replays` (the player's replays), `ui`
 (a headless browser). Tests skip, with the reason, when what they need isn't there.

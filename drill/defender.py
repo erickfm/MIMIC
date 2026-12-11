@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
-"""A scripted defender for punish practice: after one hit from a recorded game, the player who was
-hit holds a chosen DI and takes a chosen option on the floor (tech in place / left / right, or no
-tech and then a chosen getup).
+"""The opponent in punish practice: a policy over the whole rep. Every time they are hit they hold
+a chosen DI; every time they land in tumble they take a chosen tech (the sim forces it, whatever is
+pressed: MeleeSim.send(tech=)); after a missed tech they take a chosen getup. Whenever `step`
+returns no pad, someone else (the bot) plays them.
 
-The tech has to be pressed in the 20 frames before landing, so the landing frame has to be known.
-It is found by running the sim once with the DI and no tech (`probe`): the path to the first landing
-depends only on the hit and the DI unless the attacker hits again first.
+Also here: `Trace` (the frames of a rep), `verdict` (was the first hit a punish: did it land before
+they could act) and `Ender` (when a rep is over).
 
-  python3 drill/defender.py GAME.slp --port 1 --frame 4095               # every option at one hit
-  python3 drill/defender.py --study data/drill_punish/conv.jsonl --n 30   # how often each option comes out
+  python3 drill/defender.py --study data/drill_punish/conv.jsonl --n 60    # do the options come out?
 
-Frames: the sim returns frame f's state after the pads sent for f. A script decides the pad for
-f + 1 from the state at f.
+Frames: the sim returns frame f's state after the pads sent for f. `step` decides the pad for f + 1
+from the state at f.
 """
-import argparse, json, os, struct, sys
+import argparse, json, random, struct, sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -21,134 +20,285 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent), str(HERE.parent / "tools")]
 
 DAMAGE = range(75, 92)
+TUMBLE = 38
 THROWN = range(239, 244)
+GRABBED = range(223, 233)
 BOUND, WAIT = (183, 191), (184, 192)
 TECHS = {199: "in place", 200: "roll", 201: "roll"}
 GETUPS = {186: "stand", 194: "stand", 187: "attack", 195: "attack", 188: "roll", 189: "roll", 196: "roll", 197: "roll"}
+ROLLS = (200, 201, 188, 189, 196, 197)
 FLOOR = set(BOUND) | set(TECHS)
-STICK = {"none": (0, 0), "left": (-127, 0), "right": (127, 0), "up": (0, 127), "down": (0, -127)}
-DI_OPTIONS = ("none", "left", "right")
-TECH_OPTIONS = ("in place", "left", "right", "miss")
-GETUP_OPTIONS = ("stand", "left", "right", "attack")
-L_BUTTON, A_BUTTON = 0x0040, 0x0100
+A_BUTTON = 0x0100
+
+DI = ("recorded", "none", "in", "away", "left", "right", "up", "down", "mix", "bot")
+TECH = ("in place", "in", "away", "left", "right", "miss", "mix", "real", "bot")
+GETUP = ("stand", "in", "away", "left", "right", "attack", "mix", "real", "bot")
+AIR = ("fall", "bot")
+MIX_DI = ("none", "in", "away")
+MIX_TECH = ("in place", "in", "away", "miss")
+MIX_GETUP = ("stand", "in", "away", "attack")
 
 
 @dataclass
 class View:
-    """The fields of one post-frame payload the script reads (offsets = Slippi spec - 1)."""
+    """The fields of one post-frame payload read here (offsets = Slippi spec - 1)."""
     state: int
     x: float
     y: float
+    facing: float
     pct: float
     stocks: int
-    hitstun: bool
+    age: float
+    f1: int
+    f4: int
     airborne: bool
     hitlag: float
 
+    @property
+    def hitstun(self):
+        return bool(self.f4 & 0x02)
+
     @classmethod
     def of(cls, p):
-        return cls(struct.unpack_from(">H", p, 7)[0], *struct.unpack_from(">ff", p, 9),
-                   struct.unpack_from(">f", p, 0x15)[0], p[0x20], bool(p[0x28] & 0x02), bool(p[0x2E]),
+        return cls(struct.unpack_from(">H", p, 7)[0], *struct.unpack_from(">ffff", p, 9), p[0x20],
+                   struct.unpack_from(">f", p, 0x21)[0], p[0x25], p[0x28], bool(p[0x2E]),
                    struct.unpack_from(">f", p, 0x48)[0] if len(p) >= 0x4C else 0.0)
 
 
-def script_start(post, vic, hit):
-    """The last frame that plays as recorded. A hit: the hit's frame. A throw: the frame before the
-    victim is thrown (the DI is read at release, so it has to be held through the throw)."""
-    f = hit
-    while (f - 1, vic, 0) in post and View.of(post[(f - 1, vic, 0)]).state in THROWN:
-        f -= 1
-    if (f, vic, 0) in post and View.of(post[(f, vic, 0)]).state in THROWN:
-        return f - 1
-    return hit
+def in_control(v):
+    """Not being hit, thrown, held, on the floor or dying (a rep ends some frames into this)."""
+    s = v.state
+    return not (v.hitstun or v.hitlag > 0 or s in DAMAGE or s == TUMBLE or s in THROWN or s in GRABBED
+                or 183 <= s <= 204 or s <= 10)
 
 
-class Script:
-    """The defender's pads after `start`: the DI stick until the hit's hitlag (or the throw) is over,
-    then the tech's direction held until the floor (held, because a fresh flick in tumble ends the
-    tumble and there is no tech situation), the tech press on `press_at`'s pad, and after a missed
-    tech the getup. A probe is the same script without the press: it gives the landing frame."""
+class Defender:
+    """di / tech / getup / air: see DI, TECH, GETUP, AIR. first_di: the raw stick (x, y) the real
+    opponent held on the hit the rep starts from, for di="recorded". weights: {"tech": {choice:
+    weight}, "getup": {...}} for "real". edge: the stage's ledge x (past it they are left to the
+    bot, to recover). events: what they did, [{frame, what, choice}]."""
 
-    def __init__(self, Pad, di="none", tech="miss", getup=None, press_at=None, land=None, di_only=False):
-        self.Pad, self.di, self.tech, self.getup, self.press_at = Pad, di, tech, getup, press_at
-        self.di_only = di_only    # only the DI is scripted: over as soon as it has been read
-        self.land = land          # the landing frame a probe found: its pad carries the tech's direction
-        self.launched = False     # the DI has been read
-        self.floored = False
-        self.done = False         # the option is over (or can't go on): someone else plays from here
+    def __init__(self, Pad, di="recorded", tech="mix", getup="mix", air="fall", first_di=None, weights=None,
+                 edge=None, seed=None):
+        if di not in DI or tech not in TECH or getup not in GETUP or air not in AIR:
+            raise ValueError("unknown practice option")
+        self.Pad, self.di, self.tech, self.getup, self.air = Pad, di, tech, getup, air
+        self.first_di, self.weights, self.edge = first_di, weights or {}, edge
+        self.rng = random.Random(seed)
+        self.events = []
+        self.hits = 0
+        self._in_hit = self._floored = self._up = False
+        self._stick = (0, 0)
+        self._tech = self._pick("tech", MIX_TECH, self.tech)
+        self._getup = self._pick("getup", MIX_GETUP, self.getup)
+        self._wait = 0
+        self._roll = None           # (event, x at its start, attacker's x then): its side is named when it ends
+
+    def _pick(self, what, mix, mode):
+        if mode == "mix":
+            return self.rng.choice(mix)
+        if mode == "real":
+            w = self.weights.get(what) or {}
+            keys = [k for k in mix if w.get(k, 0) > 0]
+            return self.rng.choices(keys, [w[k] for k in keys])[0] if keys else self.rng.choice(mix)
+        return mode
+
+    @staticmethod
+    def _side(word, v, a):
+        """in / away (relative to the attacker now) as -1 left, +1 right; left / right as is."""
+        if word in ("left", "right"):
+            return -1 if word == "left" else 1
+        toward = 1 if a.x >= v.x else -1
+        return toward if word == "in" else -toward
+
+    def _new_hit(self, f, v, a):
+        self.hits += 1
+        mode = self.di
+        if mode == "recorded":
+            mode = "raw" if self.hits == 1 and self.first_di is not None else "mix"
+        if mode == "mix":
+            mode = self.rng.choice(MIX_DI)
+        if mode == "raw":
+            self._stick, name = tuple(self.first_di), "as it happened"
+        elif mode in ("in", "away", "left", "right"):
+            self._stick, name = (127 * self._side(mode, v, a), 0), mode
+        elif mode in ("up", "down"):
+            self._stick, name = (0, 127 if mode == "up" else -127), mode
+        else:
+            self._stick, name = (None if mode == "bot" else (0, 0)), mode
+        self.events.append(dict(frame=f, what="di", choice=name))
+        if self.hits > 1 or self._floored:        # a new knockdown may follow: new choices
+            self._tech = self._pick("tech", MIX_TECH, self.tech)
+            self._getup = self._pick("getup", MIX_GETUP, self.getup)
+        self._floored = self._up = False
+        self._wait = self.rng.randrange(0, 16) if self.getup in ("mix", "real") else 0
+
+    def settle(self, v):
+        """Name a roll still going on when the rep ends by the way it has moved so far."""
+        if self._roll:
+            ev, x0, ax = self._roll
+            d = v.x - x0
+            if abs(d) > 1:
+                ev["choice"] = ev["choice"].replace("roll", "in" if d * (ax - x0) > 0 else "away")
+            self._roll = None
+
+    def tech_byte(self, v, a):
+        """What the sim is told for this fighter this frame (MeleeSim.send(tech=))."""
+        t = self._tech
+        if t == "bot":
+            return 0
+        if t == "in place":
+            return 1
+        if t == "miss":
+            return 4
+        return 2 if self._side(t, v, a) * (1 if v.facing >= 0 else -1) > 0 else 3      # forward: the way they face
+
+    def step(self, f, v, a):
+        """(pad or None, tech byte) for frame f + 1, from the defender's and the attacker's state at f.
+        None: not scripted this frame (the bot's pad stands)."""
+        s = v.state
+        pad, tb = None, self.tech_byte(v, a)
+        if self._roll and s not in ROLLS:
+            ev, x0, ax = self._roll
+            d = v.x - x0
+            if abs(d) > 1:
+                ev["choice"] = ev["choice"].replace("roll", "in" if d * (ax - x0) > 0 else "away")
+            self._roll = None
+        if s in THROWN or (v.hitlag > 0 and s in DAMAGE):
+            if not self._in_hit:
+                self._new_hit(f, v, a)
+            self._in_hit = True
+            if self._stick is not None:
+                pad = self.Pad(stick_x=self._stick[0], stick_y=self._stick[1])
+            return pad, tb
+        self._in_hit = False
+        if s in FLOOR and not self._floored:
+            self._floored = True
+            ev = dict(frame=f, what="tech", choice="miss" if s in BOUND else ("tech in place" if s == 199 else "tech roll"))
+            self.events.append(ev)
+            if s in ROLLS:
+                self._roll = (ev, v.x, a.x)
+        if s in GETUPS and not self._up:
+            self._up = True
+            ev = dict(frame=f, what="getup", choice={"stand": "stand", "attack": "getup attack", "roll": "roll"}[GETUPS[s]])
+            self.events.append(ev)
+            if s in ROLLS:
+                self._roll = (ev, v.x, a.x)
+        off = self.edge is not None and (abs(v.x) > self.edge or v.y < -6)
+        if s in DAMAGE or s == TUMBLE:
+            if v.hitstun or (self.air == "fall" and not off and self.hits):
+                pad = self.Pad()
+        elif s in BOUND or s in TECHS:
+            pad = self.Pad()
+        elif s in WAIT:
+            g = self._getup
+            if g != "bot":
+                pad = self.Pad()
+                if self._wait > 0:
+                    self._wait -= 1
+                elif g == "stand":
+                    pad.stick_y = 127
+                elif g == "attack":
+                    pad.button |= A_BUTTON
+                else:
+                    pad.stick_x = 127 * self._side(g, v, a)
+        return pad, tb
+
+
+# ── the frames of a rep, and what they amount to ───────────────────────────────────────────────
+
+class Trace:
+    """Both fighters' Views from the frame the player takes over."""
+
+    def __init__(self):
+        self.frames, self.me, self.opp = [], [], []
+
+    def add(self, f, me, opp):
+        self.frames.append(f)
+        self.me.append(me)
+        self.opp.append(opp)
+
+
+def verdict(trace, events=()):
+    """dict(verdict, hit_after, hits, true_hits, damage, kill, their): `punished` when the first hit
+    after the takeover landed before they could act; `late` when it landed after; `missed` when
+    there was none; `got hit` when the player was hit before hitting. "Could act" is conversions.py's
+    rule, counted from their last landing on the floor (once down, they are committed)."""
+    import numpy as np
+    import decision_points as D
+    O, M = trace.opp, trace.me
+    n = len(O)
+    if n < 2:
+        return dict(verdict="missed", hit_after=None, hits=0, true_hits=0, damage=0.0, kill=False, their=list(events))
+    st = np.array([v.state for v in O])
+    hl = np.array([v.hitlag for v in O])
+    can, _ = D.can_act(st, np.array([v.f1 for v in O]), np.array([v.f4 for v in O]), hl, np.array([v.age for v in O]))
+    hs = np.array([v.hitstun for v in O])
+    free = can | ((st >= 75) & (st <= 91) & ~hs & (hl <= 0))
+    free &= ~((st >= 183) & (st <= 198))
+    pct = np.array([v.pct for v in O])
+    mine = np.array([v.pct for v in M])
+    hits = [i for i in range(1, n) if pct[i] > pct[i - 1]]
+    got = next((i for i in range(1, n) if mine[i] > mine[i - 1]), None)
+    floor = [i for i in range(n) if st[i] in FLOOR and (i == 0 or st[i - 1] not in FLOOR)]
+    true, prev = [], 0
+    for h in hits:
+        lo = max([prev] + [i for i in floor if i <= h])
+        true.append(not free[lo:h].any())
+        prev = h
+    kill = any(b.stocks < a.stocks for a, b in zip(O, O[1:]))
+    out = dict(hit_after=hits[0] if hits else None, hits=len(hits), true_hits=int(sum(true)),
+               damage=round(float(np.clip(np.diff(pct), 0, None).sum()), 1), kill=bool(kill), their=list(events))
+    if got is not None and (not hits or got < hits[0]):
+        out["verdict"] = "got hit"
+    elif not hits:
+        out["verdict"] = "missed"
+    else:
+        out["verdict"] = "punished" if true[0] else "late"
+    return out
+
+
+class Ender:
+    """When a rep is over: some frames after they got away, after a kill, or after the player was hit."""
+
+    def __init__(self, away=60, after_kill=40, after_hit=30):
+        self.away, self.after_kill, self.after_hit = away, after_kill, after_hit
+        self.run = 0
+        self.t_kill = self.t_hit = None
+        self.prev = None
         self.why = None
 
-    def _over(self, v):
-        if v.state <= 10:
-            return "died"
-        if self.floored:
-            if v.state in WAIT and not self.getup:
-                return "lying: the getup is not scripted"
-            if v.state not in range(183, 205):
-                return "up"
-            return None
-        if self.launched:
-            if self.di_only:
-                return "launched"
-            if v.hitlag > 0:
-                return "hit again"
-            if v.state not in DAMAGE and v.state not in THROWN and not v.hitstun:
-                return "no floor"
-        return None
-
-    def pad(self, f, v):
-        """The pad for frame f + 1, given the defender's state at f. Sets `done` when that pad is
-        the script's last word (it is neutral then)."""
-        p = self.Pad()
-        if v.state in FLOOR:
-            self.floored = True
-        self.why = self.why or self._over(v)
-        if self.why:
-            self.done = True
-            return p
-        if not self.launched:
-            p.stick_x, p.stick_y = STICK[self.di] if isinstance(self.di, str) else self.di     # (or raw x, y)
-            if v.state in DAMAGE and v.hitlag <= 1.0:
-                self.launched = True                  # f + 1 is past the hitlag: the DI was read
-        elif not self.floored and self.tech in ("left", "right"):
-            p.stick_x = STICK[self.tech][0]
-        if self.land is not None and f + 1 == self.land and self.tech != "miss":
-            # a hit that floors them as its hitlag ends: the landing frame's stick is the tech's
-            p.stick_x, p.stick_y = STICK[self.tech] if self.tech in STICK else (0, 0)
-        if self.press_at is not None and f + 1 == self.press_at:
-            p.button |= L_BUTTON
-            p.trigger_l = 255
-        if v.state in WAIT and self.getup:
-            if self.getup == "stand":
-                p.stick_y = 127
-            elif self.getup == "attack":
-                p.button |= A_BUTTON
-            else:
-                p.stick_x = STICK[self.getup][0]
-        return p
+    def step(self, me, opp):
+        """True when the rep should end after this frame."""
+        if self.prev is not None:
+            pm, po = self.prev
+            if opp.pct > po.pct:
+                self.run = 0
+            if me.pct > pm.pct and self.t_hit is None:
+                self.t_hit = 0
+            if (opp.stocks < po.stocks or opp.state <= 10) and self.t_kill is None:
+                self.t_kill = 0
+        self.prev = (me, opp)
+        self.run = self.run + 1 if in_control(opp) else 0
+        for name, t, cap in (("kill", self.t_kill, self.after_kill), ("you were hit", self.t_hit, self.after_hit)):
+            if t is not None and t >= cap:
+                self.why = name
+                return True
+        if self.t_kill is not None:
+            self.t_kill += 1
+        if self.t_hit is not None:
+            self.t_hit += 1
+        if self.run >= self.away and self.t_kill is None:
+            self.why = "escaped"
+            return True
+        return False
 
 
-def locked_out(pre, vic, start, land):
-    """The frame of the latest recorded shield press in the second before landing, or None: the
-    likely reason when no tech comes out (the count of frames since a press stops during hitlag, so
-    the 40 can be more than 40 frames of the clock)."""
-    def held(f):
-        p = pre.get((f, vic, 0))
-        if p is None:
-            return (False,) * 4
-        b = struct.unpack_from(">H", p, 48)[0]
-        l, r = struct.unpack_from(">ff", p, 50)
-        return (bool(b & 0x0040), bool(b & 0x0020), l > 0.3, r > 0.3)
-    for f in range(start, land - 62, -1):
-        if any(now and not was for now, was in zip(held(f), held(f - 1))):
-            return f
-    return None
+# ── a check without the bot or the page: do the options come out? ──────────────────────────────
 
-
-def play(slp, vic, start, script, limit=220, after_floor=45, rec=None, others_until=None):
-    """Replay `slp` through `start`, then the defender follows `script`; everyone else plays as
-    recorded through `others_until` (default `start`) and holds nothing after it. Returns the
-    defender's View per frame from `start` on: {frame: View}."""
+def play(slp, vic, att, start, defender, limit=260, rec=None):
+    """Replay `slp` through `start`; then the defender follows its policy (holding nothing when it
+    has no pad) and everyone else holds nothing. Returns {frame: (defender View, attacker View)}."""
     from pads import pad_from_pre
     from rlvr.sim.melee_sim import Pad
     from seeds import Seeds, open_sim
@@ -156,7 +306,7 @@ def play(slp, vic, start, script, limit=220, after_floor=45, rec=None, others_un
     pre, _ = rec or recorded(slp)
     sim, seed_of = open_sim(slp, Seeds.of(slp))
     pads = lambda f: [pad_from_pre(pre[(f, q, 0)]) if (f, q, 0) in pre else Pad() for q in range(4)]
-    out, floor_at = {}, None
+    out = {}
     try:
         fr = sim.reset(initial_pads=pads(-123), seed=seed_of(-123))
         seen = None
@@ -166,157 +316,61 @@ def play(slp, vic, start, script, limit=220, after_floor=45, rec=None, others_un
         if fr is None:
             raise RuntimeError(f"the sim's game ended at frame {seen}, before frame {start}")
         while fr is not None and fr.index < start + limit:
-            v = View.of(fr.post[(vic, 0)])
-            out[fr.index] = v
-            if floor_at is None and v.state in FLOOR:
-                floor_at = fr.index
-            if floor_at is not None and fr.index >= floor_at + after_floor and not script.getup:
-                break
-            if floor_at is not None and script.getup and fr.index >= floor_at + after_floor + 60:
-                break
-            wire = pads(fr.index + 1) if others_until is not None and fr.index + 1 <= others_until else [Pad(), Pad(), Pad(), Pad()]
-            wire[vic] = script.pad(fr.index, v)
-            fr = sim.step(wire, seed_of(fr.index + 1))
+            v, a = View.of(fr.post[(vic, 0)]), View.of(fr.post[(att, 0)])
+            out[fr.index] = (v, a)
+            pad, tb = defender.step(fr.index, v, a)
+            wire = [Pad(), Pad(), Pad(), Pad()]
+            if pad is not None:
+                wire[vic] = pad
+            tech = [0, 0, 0, 0]
+            tech[vic] = tb
+            fr = sim.step(wire, seed_of(fr.index + 1), tech=tech)
     finally:
         sim.close()
     return out
 
 
-def outcome(views, start):
-    """What the defender did on the floor: dict(floor=frame or None, what=..., x=..., getup=...)."""
-    fs = sorted(views)
-    stocks0 = views[fs[0]].stocks
-    for f in fs:
-        v = views[f]
-        if v.stocks < stocks0 or v.state <= 10:
-            return dict(floor=None, what="died", frame=f)
-        if v.state in FLOOR:
-            later = [views[g] for g in fs if f <= g <= f + 30]
-            dx = later[-1].x - v.x
-            if v.state in TECHS:
-                what = TECHS[v.state]
-                if what == "roll":
-                    what = "right" if dx > 0 else "left"
-                return dict(floor=f, what=what, x=round(v.x, 1), y=round(v.y, 1), end_x=round(later[-1].x, 1))
-            res = dict(floor=f, what="miss", x=round(v.x, 1), y=round(v.y, 1))
-            for g in fs:
-                if g > f and views[g].state in GETUPS:
-                    w = GETUPS[views[g].state]
-                    if w == "roll":
-                        end = [views[h] for h in fs if g <= h <= g + 25][-1]
-                        w = "right" if end.x > views[g].x else "left"
-                    res["getup"], res["getup_frame"] = w, g
-                    break
-                if g > f and views[g].state not in range(183, 199):
-                    res["getup"] = "left the floor"       # slid off, or was hit
-                    break
-            return res
-        if f > start + 1 and v.state not in DAMAGE and v.state not in THROWN and v.hitlag <= 0 and not v.hitstun:
-            return dict(floor=None, what="no floor", frame=f, state=v.state, x=round(v.x, 1), y=round(v.y, 1))
-    return dict(floor=None, what="still in the air", frame=fs[-1])
-
-
-def find_press(slp, vic, start, di="none", tech="in place", others_until=None, rec=None):
-    """Where the tech press goes for one option: dict(ok, press_at, land, why, got). ok is False
-    when the option can't happen at this hit (why: 'no floor', 'died', 'locked out', 'failed').
-    tech 'miss' needs no press: ok says whether they hit the floor at all with this DI."""
-    from rlvr.sim.melee_sim import Pad
-    from tools.sim_env_check import recorded
-    rec = rec or recorded(slp)
-    kw = dict(rec=rec, others_until=others_until)
-    probe = outcome(play(slp, vic, start, Script(Pad, di=di, tech=tech), **kw), start)
-    if probe["floor"] is not None and probe["what"] != "miss":
-        # they tech without a press from the script: a shield press in the recorded game, shortly
-        # before the hit, is still good at landing. Only the direction is the script's.
-        if tech != "miss":
-            got = outcome(play(slp, vic, start, Script(Pad, di=di, tech=tech, land=probe["floor"]), **kw), start)
-            if got["what"] == tech:
-                return dict(ok=True, press_at=None, land=probe["floor"], why=None, got=got)
-            probe = got
-        return dict(ok=False, press_at=None, land=probe["floor"], why="already teching", got=probe)
-    if probe["what"] != "miss":
-        return dict(ok=False, press_at=None, land=None, why=probe["what"], got=probe)
-    land = probe["floor"]
-    if tech == "miss":
-        return dict(ok=True, press_at=None, land=land, why=None, got=probe)
-    # The game takes the tech when the last shield press is under 20 frames old at landing and came
-    # 40 or more frames after the press before it (ftCo_800986B0); a press made in the recorded game
-    # before the hit counts as that earlier press. The sim is the judge: try a few times.
-    got = probe
-    for back in (3, 1, 8, 15):
-        press = land - back
-        if press <= start:
-            continue
-        got = outcome(play(slp, vic, start, Script(Pad, di=di, tech=tech, press_at=press, land=land), **kw), start)
-        if got["what"] == tech:
-            return dict(ok=True, press_at=press, land=land, why=None, got=got)
-    lock = locked_out(rec[0], vic, start, land)
-    return dict(ok=False, press_at=None, land=land, why="locked out" if lock is not None else "failed", got=got)
-
-
-def options_at(slp, vic, hit, dis=DI_OPTIONS, techs=("in place", "left", "right"), getups=GETUP_OPTIONS, getup_di="none"):
-    """Every option at one hit (`hit`: the last frame that plays as recorded, conversions.py's
-    script_start): [{di, tech, getup, got: outcome, ok, why}]. `why` says when an option
-    can't happen here: 'no floor' (with this DI they never land in tumble), 'locked out' (a recorded
-    shield press shortly before the hit), 'slid off' (no getup: they bounce off the edge)."""
-    from rlvr.sim.melee_sim import Pad
-    from tools.sim_env_check import recorded
-    rec = recorded(slp)
-    start = hit
-    rows = []
-    for di in dis:
-        miss = find_press(slp, vic, start, di, "miss", rec=rec)
-        rows.append(dict(di=di, tech="miss", getup=None, got=miss["got"], ok=miss["ok"], why=miss["why"], start=start))
-        for tech in techs:
-            r = find_press(slp, vic, start, di, tech, rec=rec)
-            rows.append(dict(di=di, tech=tech, getup=None, got=r["got"], ok=r["ok"], why=r["why"], land=r["land"],
-                             press=None if r["press_at"] is None else r["land"] - r["press_at"]))
-        if di == getup_di and miss["ok"]:
-            for gu in getups:
-                got = outcome(play(slp, vic, start, Script(Pad, di=di, getup=gu), rec=rec), start)
-                ok = got.get("getup") == gu
-                rows.append(dict(di=di, tech="miss", getup=gu, got=got, ok=ok,
-                                 why=None if ok else ("slid off" if got.get("getup") == "left the floor" else "failed")))
-    return rows
-
-
 def _study_one(args):
-    slp, vic, hit, tag = args
+    from rlvr.sim.melee_sim import Pad
+    from tools.sim_env_check import recorded
+    slp, vic, att, start, tag = args
+    rows = []
     try:
-        return dict(tag=tag, rows=options_at(slp, vic, hit))
+        rec = recorded(slp)
+        for di in ("none", "in", "away"):
+            for tech in ("in place", "in", "away", "miss"):
+                getups = ("stand", "in", "away", "attack") if tech == "miss" and di == "none" else ("bot",)
+                for gu in getups:
+                    d = Defender(Pad, di=di, tech=tech, getup=gu, air="fall", seed=0)
+                    views = play(slp, vic, att, start, d, rec=rec)
+                    ev = {e["what"]: e["choice"] for e in d.events}
+                    died = any(v.state <= 10 for v, _ in views.values())
+                    rows.append(dict(di=di, tech=tech, getup=gu, did=ev, died=died, hits=d.hits))
+        return dict(tag=tag, rows=rows)
     except Exception as e:
         return dict(tag=tag, error=f"{type(e).__name__}: {str(e)[:160]}")
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("slp", nargs="?")
-    ap.add_argument("--port", type=int, help="the player who was hit (0-3)")
-    ap.add_argument("--frame", type=int, help="the last frame that plays as recorded (a hit's script_start)")
-    ap.add_argument("--study", help="conv.jsonl: sample floor situations from it")
+    ap.add_argument("--study", required=True, help="conv.jsonl: sample floor situations from it")
     ap.add_argument("--n", type=int, default=30)
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--jobs", type=int, default=8)
+    ap.add_argument("--jobs", type=int, default=6)
     ap.add_argument("--out")
     a = ap.parse_args()
-    if a.slp:
-        for r in options_at(a.slp, a.port, a.frame):
-            print(json.dumps(r))
-        return
-    import random
+    import collections
     from concurrent.futures import ProcessPoolExecutor
     ev = []
     for line in open(a.study):
         g = json.loads(line)
         if g.get("ics"):
             continue                                    # the sim doesn't play Ice Climbers games
-        vic = g["players"][1 - g["me"]]["port"]
+        vic, att = g["players"][1 - g["me"]]["port"], g["players"][g["me"]]["port"]
         for c in g["conversions"]:
-            if c["by"] != "me":
-                continue
-            for m in c["moves"]:
-                if "floor" in m and m["floor"] in ("missed tech", "tech in place", "tech roll"):
-                    ev.append((g["path"], vic, m["script_start"], f"{Path(g['path']).name}:{m['script_start']}:{m['name']}:{m['victim_pct']:.0f}%"))
+            for m in c["moves"] if c["by"] == "me" else ():
+                if m.get("floor") in ("missed tech", "tech in place", "tech roll"):
+                    ev.append((g["path"], vic, att, m["script_start"], f"{Path(g['path']).name}:{m['script_start']}:{m['name']}:{m['victim_pct']:.0f}%"))
     random.Random(a.seed).shuffle(ev)
     with ProcessPoolExecutor(a.jobs) as ex:
         res = list(ex.map(_study_one, ev[:a.n]))
@@ -328,13 +382,18 @@ def main():
     print(f"{len(res)} situations, {len(errs)} errors")
     for r in errs[:5]:
         print("  ", r["tag"], r["error"])
-    import collections
+    want = {"in place": "tech in place", "in": "tech in", "away": "tech away", "miss": "miss"}
     tally = collections.defaultdict(collections.Counter)
     for r in res:
         for row in r.get("rows", ()):
-            key = ("no tech" if row["tech"] == "miss" and row["getup"] is None
-                   else f"tech {row['tech']}" if row["getup"] is None else f"getup {row['getup']}")
-            tally[key]["ok" if row["ok"] else row["why"]] += 1
+            did = row["did"]
+            if "tech" not in did:
+                tally[f"tech {row['tech']}"]["died" if row["died"] else "no floor"] += 1
+                continue
+            tally[f"tech {row['tech']}"]["ok" if did["tech"] == want[row["tech"]] else f"got {did['tech']}"] += 1
+            if row["getup"] != "bot":
+                g = {"stand": "stand", "attack": "getup attack"}.get(row["getup"], row["getup"])
+                tally[f"getup {row['getup']}"]["ok" if did.get("getup") == g else f"got {did.get('getup')}"] += 1
     for k, c in tally.items():
         print(f"  {k:<16} " + ", ".join(f"{w}: {n}" for w, n in c.most_common()))
 

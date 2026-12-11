@@ -1,10 +1,12 @@
 // The page's logic that needs no page (drill/web/logic.js): how replay loads go to the viewer, the
-// live speeds offered, the practice tally, seeks and the viewer's answers, and the punish list and
-// practice. node --test "drill/tests/js/*.test.mjs"
+// live speeds offered, the practice tally, seeks and the viewer's answers, the punish list, and
+// training (the options, the routes, the deck, the numbers and verdicts in words). node --test "drill/tests/js/*.test.mjs"
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { viewerSender, liveSpeeds, pickSpeed, tallyStats, seekEcho, punishText, punishRows, punishEnded, punishFree, findPunish, sideNote,
-         punishChoice, defendBody, surpriseOrder, SURPRISE, punishOutcome, defendWords, triesLine } from "../../web/logic.js";
+import { viewerSender, liveSpeeds, pickSpeed, tallyStats, seekEcho, punishText, punishRows, punishEnded, punishFree, findPunish,
+         DI_OPTS, TECH_OPTS, GETUP_OPTS, drillOptions, getupMatters, defendOf, repKey, parseTrain, trainHash, hitHash, deckUrl, makeDeck,
+         itemFromHit, floorWords, count, kindHead, practiceLine, originalLine, realLine, masterLine, eventWords, theirWords, theirKeys, drillTally, verdictOf, triesLine,
+         groupTries, tryEnd } from "../../web/logic.js";
 
 const tick = (ms = 5) => new Promise((r) => setTimeout(r, ms));
 // a viewer that records what it's sent; answer() is its "loaded"
@@ -324,79 +326,196 @@ test("punishes: a link's hit is found by its script_start", () => {
   assert.equal(findPunish(null, 1), null);
 });
 
-test("punish practice: which of left and right is away from the player", () => {
-  assert.equal(sideNote("right", 12.5), "away from you");
-  assert.equal(sideNote("left", 12.5), "toward you");
-  assert.equal(sideNote("right", -3), "toward you");
-  assert.equal(sideNote("left", -3), "away from you");
-  assert.equal(sideNote("left", 0), "");
-  assert.equal(sideNote("none", 5), "");
+// ── training ──
+const ITEM = { id: "g1:200", game: "g1", start: 200, kind: "techchase", move: "down air", pct: 46.2, opp: "FALCO", opp_name: "Falco", air: "fall",
+               original: { outcome: "none", their: "tech away", damage_after: 0 } };
+
+test("training: stored options are made whole; the defaults are DI as recorded, tech mix, getup mix", () => {
+  assert.deepEqual(drillOptions(null), { di: "recorded", tech: "mix", getup: "mix" });
+  assert.deepEqual(drillOptions({ di: "away", tech: "in place", getup: "attack" }), { di: "away", tech: "in place", getup: "attack" });
+  assert.deepEqual(drillOptions({ di: "left", tech: "surprise", getup: 3 }), { di: "recorded", tech: "mix", getup: "mix" });      // the old panel's words are gone
+  for (const list of [DI_OPTS, TECH_OPTS, GETUP_OPTS]) assert.ok(!list.some(([k]) => k === "left" || k === "right"));
 });
 
-test("punish practice: what is sent to the server for a rep", () => {
-  assert.deepEqual(defendBody(200, { di: "recorded", floor: "bot", getup: "bot" }), { start: 200, di: "recorded", tech: "bot", getup: null });
-  assert.deepEqual(defendBody(200, { di: "left", floor: "in place", getup: "stand" }), { start: 200, di: "left", tech: "in place", getup: null });
-  assert.deepEqual(defendBody(200, { di: "none", floor: "miss", getup: "attack" }), { start: 200, di: "none", tech: "miss", getup: "attack" });
-  assert.deepEqual(defendBody(200, { di: "none", floor: "miss", getup: "bot" }), { start: 200, di: "none", tech: "miss", getup: null });
-  // Surprise me: the pick, with the getup left to the bot; no pick possible: the bot decides
-  assert.deepEqual(defendBody(200, { di: "right", floor: "surprise", getup: "stand" }, "miss"), { start: 200, di: "right", tech: "miss", getup: null });
-  assert.deepEqual(defendBody(200, { di: "right", floor: "surprise", getup: "stand" }, null), { start: 200, di: "right", tech: "bot", getup: null });
+test("training: what is sent to the server for a rep; the air comes from the situation", () => {
+  assert.deepEqual(defendOf(ITEM, { di: "recorded", tech: "mix", getup: "mix" }), { start: 200, di: "recorded", tech: "mix", getup: "mix", air: "fall" });
+  assert.deepEqual(defendOf({ ...ITEM, air: "bot" }, { di: "in", tech: "miss", getup: "attack" }), { start: 200, di: "in", tech: "miss", getup: "attack", air: "bot" });
+  assert.deepEqual(defendOf({ start: 5 }, drillOptions()), { start: 5, di: "recorded", tech: "mix", getup: "mix" });      // no air given: the server decides
 });
 
-test("punish practice: a stored choice is made whole", () => {
-  assert.deepEqual(punishChoice(null), { di: "recorded", floor: "bot", getup: "bot" });
-  assert.deepEqual(punishChoice({ di: "left", floor: "surprise", getup: "nope" }), { di: "left", floor: "surprise", getup: "bot" });
-  assert.deepEqual(punishChoice({ di: "sideways", floor: 3 }), { di: "recorded", floor: "bot", getup: "bot" });
+test("training: the getup has a say only when a tech can be missed; the same rep is the same situation and options", () => {
+  assert.deepEqual(["mix", "real", "miss", "bot", "in place", "in", "away"].map((tech) => getupMatters({ tech })), [true, true, true, true, false, false, false]);
+  const o = drillOptions();
+  assert.equal(repKey(ITEM, o), repKey({ ...ITEM }, { ...o }));
+  assert.notEqual(repKey(ITEM, o), repKey(ITEM, { ...o, tech: "away" }));
+  assert.notEqual(repKey(ITEM, o), repKey({ ...ITEM, id: "g1:300" }, o));
 });
 
-test("punish practice: Surprise me tries every floor option once, in a random order, without the refused ones", () => {
-  const seen = new Set();
-  for (let i = 0; i < 200; i++) {
-    const o = surpriseOrder();
-    assert.deepEqual([...o].sort(), [...SURPRISE].sort());
-    seen.add(o[0]);
-  }
-  assert.equal(seen.size, SURPRISE.length);            // each can come first
-  assert.deepEqual(surpriseOrder(["in place", "left", "right"]), ["miss"]);
-  assert.deepEqual(surpriseOrder(SURPRISE), []);
-  assert.deepEqual(surpriseOrder([], () => 0), ["left", "right", "miss", "in place"]);     // (a fixed order for a fixed draw)
+test("training: the routes", () => {
+  assert.deepEqual(parseTrain("/train/techchase"), { kind: "techchase", opp: null, move: null, only: "dropped", src: null });
+  assert.deepEqual(parseTrain("/train/followup?opp=FALCO&move=up+throw&only=all"), { kind: "followup", opp: "FALCO", move: "up throw", only: "all", src: null });
+  assert.deepEqual(parseTrain("/train/hit/0053b0e5ec9c0733/727"), { hit: { game: "0053b0e5ec9c0733", start: 727 } });
+  assert.deepEqual(parseTrain("/train/hit/abc/-12"), { hit: { game: "abc", start: -12 } });
+  for (const h of ["", "/", "/games", "/game/abc", "/train", "/train/", "/train/hit", "/train/hit/abc"]) assert.equal(parseTrain(h), null, h);
+  assert.equal(trainHash({ kind: "techchase", opp: null, move: null, only: "dropped" }), "#/train/techchase");
+  assert.equal(trainHash({ kind: "missed", opp: "FOX", move: "roll in", only: "all" }), "#/train/missed?opp=FOX&move=roll+in&only=all");
+  const s = { kind: "followup", opp: "DOC", move: "up throw", only: "all", src: null };
+  assert.deepEqual(parseTrain(trainHash(s).slice(1)), s);            // there and back
+  // a practice pack: the bot games against a character (all of them: a pack has no drops)
+  const pk = { kind: "techchase", opp: "SHEIK", move: null, only: "dropped", src: "pack" };
+  assert.equal(trainHash(pk), "#/train/techchase?opp=SHEIK&src=pack");
+  assert.equal(trainHash({ ...pk, only: "all" }), "#/train/techchase?opp=SHEIK&src=pack");
+  assert.deepEqual(parseTrain(trainHash(pk).slice(1)), pk);
+  assert.equal(parseTrain("/train/techchase?src=pack").src, null);                    // no opponent, no pack
+  assert.equal(deckUrl(pk, 30, 3), "/api/train/deck?kind=techchase&opp=SHEIK&src=pack&n=30&seed=3");
+  assert.equal(hitHash("abc", 727), "#/train/hit/abc/727");
+  assert.deepEqual(parseTrain(hitHash("abc", 727).slice(1)), { hit: { game: "abc", start: 727 } });
+  assert.equal(deckUrl({ kind: "techchase", only: "dropped" }, 30, 7), "/api/train/deck?kind=techchase&only=dropped&n=30&seed=7");
+  assert.equal(deckUrl({ kind: "missed", opp: "FOX", move: "roll in", only: "all" }, 5, 1), "/api/train/deck?kind=missed&opp=FOX&move=roll+in&only=all&n=5&seed=1");
 });
 
-test("punish practice: a rep's result in words", () => {
-  const d = { di_name: "left", tech_name: "miss", getup_name: "attack", over: "up" };
-  let o = punishOutcome({ first_hit: 23, dealt: 14.4, took_stock: false }, d, { di: "left", floor: "miss", getup: "attack" });
-  assert.equal(o.hit, true);
-  assert.equal(o.head, "You hit them 23 frames after you could move.");
-  assert.equal(o.dealt, "Dealt 14%.");
-  assert.deepEqual(o.they, ["On the floor: no tech, then getup attack.", "Their DI: left.", "Once they were up the bot played their side."]);
-  o = punishOutcome({ first_hit: null, dealt: 0, took_stock: false }, { di_name: "recorded", tech_name: "in place", getup_name: null, over: null }, { di: "recorded", floor: "in place", getup: "bot" });
-  assert.equal(o.hit, false);
-  assert.equal(o.head, "You never hit them.");
-  assert.deepEqual(o.they, ["On the floor: tech in place.", "Their DI: as it happened."]);
-  o = punishOutcome({ first_hit: 1, dealt: 30, took_stock: true }, { di_name: "none", tech_name: "right", over: "died" }, { di: "none", floor: "surprise", getup: "bot" }, "right");
-  assert.equal(o.head, "You hit them 1 frame after you could move.");
-  assert.equal(o.dealt, "Dealt 30%, and took the stock.");
-  assert.deepEqual(o.they, ["The surprise was: tech right.", "Their DI: none.", "They died."]);
-  o = punishOutcome({ first_hit: null, dealt: 0 }, { di_name: "none", tech_name: "bot", over: "launched" }, { di: "none", floor: "surprise", getup: "bot" }, null);
-  assert.deepEqual(o.they, ["None of the floor options can happen at this hit, so the bot decided.", "Their DI: none.", "After the DI the bot played their side."]);
-  o = punishOutcome({ first_hit: 40, dealt: 9 }, { di_name: "recorded", tech_name: "bot", over: "launched" }, { di: "recorded", floor: "bot", getup: "bot" });
-  assert.deepEqual(o.they, ["On the floor: the bot decided.", "Their DI: as it happened.", "After the DI the bot played their side."]);
+test("training: the deck goes one by one and around; one that can't be played is taken out; more can be added", () => {
+  const it = (n) => ({ id: `g:${n}` });
+  const d = makeDeck([it(1), it(2), it(3)]);
+  assert.deepEqual([d.size(), d.at(), d.cur().id, d.next().id, d.atEnd()], [3, 0, "g:1", "g:2", false]);
+  d.step(); d.step();
+  assert.deepEqual([d.cur().id, d.next().id, d.atEnd()], ["g:3", "g:1", true]);
+  assert.equal(d.add([it(3), it(4)]), 1);                             // only the new one
+  assert.deepEqual([d.size(), d.next().id, d.atEnd()], [4, "g:4", false]);
+  d.drop("g:3");                                                      // the one after it takes its place
+  assert.deepEqual([d.size(), d.cur().id], [3, "g:4"]);
+  d.drop("g:1");                                                      // one before: the place moves with it
+  assert.deepEqual([d.at(), d.cur().id], [1, "g:4"]);
+  d.drop("g:4");                                                      // the last one: around to the first
+  assert.deepEqual([d.size(), d.cur().id], [1, "g:2"]);
+  assert.equal(d.add([it(1), it(4), it(2)]), 0);                      // one taken out doesn't come back with more
+  assert.equal(d.size(), 1);
+  assert.equal(d.step().id, "g:2");                                   // one situation: it is its own next
+  d.drop("nope"); d.drop("g:2");
+  assert.deepEqual([d.size(), d.cur(), d.next(), d.step()], [0, null, null, null]);
 });
 
-test("punish practice: the opponent's option in a line", () => {
-  assert.equal(defendWords({ di_name: "none", tech_name: "miss", getup_name: "attack" }), "DI none; no tech, then getup attack");
-  assert.equal(defendWords({ di_name: "recorded", tech_name: "in place", getup_name: null }), "DI as it happened; tech in place");
-  assert.equal(defendWords({ di_name: "away", tech_name: "bot" }), "DI away from you; on the floor the bot decides");
-  assert.equal(defendWords({ di_name: "left", tech_name: "miss", getup_name: null }), "DI left; no tech");
+test("training: a hit from a game's punish list as a situation", () => {
+  const s = { me: { char: "FALCO", char_name: "Falco" }, opp: { char: "FOX", char_name: "Fox" }, stage: "Battlefield", start: "2026-12-09T10:00:00" };
+  const mv = (name, script_start, more = {}) => ({ name, script_start, victim_pct: 40, damage: 10, ...more });
+  const conv = { moves: [mv("down air", 170, { floor: "tech roll", floor_dir: "away", next_true: false }), mv("shine", 200, { next_true: true }), mv("back air", 230)] };
+  let it = itemFromHit("g1", s, conv, conv.moves[0]);
+  assert.deepEqual([it.id, it.game, it.start, it.kind, it.air, it.move, it.pct, it.opp, it.opp_name, it.stage], ["g1:170", "g1", 170, "techchase", undefined, "down air", 40, "FOX", "Fox", "Battlefield"]);
+  assert.deepEqual(it.original, { outcome: "late", their: "tech away", damage_after: 20 });
+  it = itemFromHit("g1", s, conv, conv.moves[1]);
+  assert.deepEqual([it.kind, it.original.outcome, it.original.their, it.original.damage_after], ["followup", "punished", null, 10]);
+  // what they did on the floor, in the deck's words
+  assert.deepEqual([{ floor: "tech in place" }, { floor: "tech roll", floor_dir: "in" }, { floor: "tech roll" }, { floor: "missed tech" }, { floor: "missed tech", getup: "getup roll", getup_dir: "away" },
+                    { floor: "missed tech", getup: "getup attack" }, { floor: "missed tech", getup: "get up" }, {}].map(floorWords),
+                   ["tech in place", "tech in", "tech roll", "no tech", "no tech, roll away", "no tech, getup attack", "no tech, get up", null]);
+  it = itemFromHit("g1", s, conv, conv.moves[2]);                     // the last hit: nothing came after it
+  assert.deepEqual(it.original, { outcome: "none", their: null, damage_after: 0 });
 });
 
-test("punish practice: the master's tries summed up", () => {
-  const t = (first_hit, dealt) => ({ first_hit, dealt });
-  let l = triesLine([t(17, 27.3), t(18, 43.2), t(215, 9), t(null, 0)]);
-  assert.deepEqual([l.n, l.hit, l.after, l.dealt], [4, 3, 18, 20]);            // the middle hit, not the average (one late hit doesn't move it)
-  assert.equal(l.text, "3 of 4 hit them, typically after 18 frames; 20% dealt on average");
-  assert.equal(triesLine([t(16, 22.3), t(20, 10)]).after, 18);
-  assert.equal(triesLine([t(null, 0), t(null, 0)]).text, "0 of 2 hit them; 0% dealt on average");
-  assert.equal(triesLine([t(1, 12)]).text, "hit them after 1 frame, 12% dealt");
-  assert.equal(triesLine([t(null, 0)]).text, "never hit them, 0% dealt");
+test("training: a kind's numbers in words", () => {
+  assert.equal(count(12975), "12,975");
+  const h = kindHead({ kind: "techchase", total: 12975, punished: 3114, late: 2595, none: 7266, rate: 0.24 });
+  assert.equal(h.text, "You punished 24% of 12,975");
+  assert.deepEqual(h.split.map(([name, n]) => [name, n]), [["punished", 3114], ["late", 2595], ["nothing", 7266]]);
+  assert.ok(Math.abs(h.split.reduce((x, r) => x + r[2], 0) - 1) < 1e-9);
+  assert.equal(kindHead({ total: 4, punished: 1 }).text, "You punished 25% of 4");       // no rate given: from the counts
+  assert.deepEqual([kindHead({ total: 0 }).text, kindHead({}).rate], ["None in your games yet", 0]);
+  assert.equal(practiceLine({ reps: 40, punished: 22, rate: 0.55 }), "Practiced: 40 reps, 55% punished");
+  assert.equal(practiceLine({ reps: 1, punished: 1 }), "Practiced: 1 rep, 100% punished");
+  assert.deepEqual([practiceLine(null), practiceLine({ reps: 0 })], ["", ""]);
+});
+
+test("training: what happened in the real game, in a line", () => {
+  assert.equal(originalLine({ outcome: "punished", their: "tech away", damage_after: 34.4 }), "You punished it (+34%). They: tech away.");
+  assert.equal(originalLine({ outcome: "late", their: "no tech, roll in", damage_after: 12 }), "You hit them, but late (+12%). They: no tech, roll in.");
+  assert.equal(originalLine({ outcome: "none", their: null, damage_after: 0 }), "You got nothing.");
+  assert.equal(originalLine(null), "");
+  // a bot game: what the master bot did there
+  assert.equal(originalLine({ outcome: "punished", their: "tech in", damage_after: 21 }, true), "The master bot punished it (+21%). They: tech in.");
+  assert.equal(originalLine({ outcome: "late", their: null, damage_after: 9 }, true), "The master bot hit them, but late (+9%).");
+  assert.equal(originalLine({ outcome: "none", their: null, damage_after: 0 }, true), "The master bot got nothing.");
+});
+
+test("training: real drops, and the master's target for a situation", () => {
+  assert.equal(realLine({ real: 41, graded: 90, grading: true }), "41 real drops found so far");
+  assert.equal(realLine({ real: 1, graded: 3, grading: false }), "1 real drop found");
+  assert.equal(realLine({ real: 0, graded: 12, grading: false }), "0 real drops found");
+  assert.equal(realLine({ real: 0, graded: 0, grading: true }), "Checking which of your drops the master punishes…");
+  assert.deepEqual([realLine({ real: 0, graded: 0, grading: false }), realLine({ total: 5 }), realLine(null)], ["", "", ""]);      // no grading here
+  assert.equal(masterLine({ p: 7, n: 8, hit: 8, dmg: 25.4, hits: 2.1, kills: 0, first: 14, label: "up tilt" }), "Master: punishes 7 of 8, usually up tilt, 25% on average");
+  assert.equal(masterLine({ p: 0, n: 8, hit: 2, dmg: 3, hits: 0.2, kills: 0, first: null, label: null }), "Master: punishes 0 of 8");
+  assert.equal(masterLine({ p: 4, n: 8, dmg: 0, label: null }), "Master: punishes 4 of 8");
+  assert.deepEqual([masterLine(null), masterLine(undefined), masterLine({ p: 0, n: 0 })], ["", "", ""]);       // not checked yet: nothing
+});
+
+const ev = (what, choice, frame = 0) => ({ frame, what, choice });
+test("training: what they did in a rep, in words (the server's choices)", () => {
+  assert.deepEqual(["tech in place", "tech in", "tech away", "tech roll", "miss"].map((c) => eventWords(ev("tech", c))), ["tech in place", "tech in", "tech away", "tech roll", "no tech"]);
+  assert.deepEqual(["stand", "getup attack", "in", "away", "roll"].map((c) => eventWords(ev("getup", c))), ["stood up", "getup attack", "rolled in", "rolled away", "rolled"]);
+  assert.equal(eventWords(ev("di", "as it happened")), "DI as it happened");
+  assert.equal(theirWords([ev("di", "as it happened"), ev("tech", "miss"), ev("getup", "getup attack")]), "DI as it happened · no tech · getup attack");
+  assert.equal(theirWords([ev("di", "as it happened"), ev("di", "in"), ev("di", "in"), ev("tech", "tech in")]), "DI as it happened, in · tech in");      // each DI once
+  assert.equal(theirWords([ev("di", "a"), ev("di", "b"), ev("di", "c"), ev("di", "d")]), "DI a, b, c…");
+  assert.deepEqual([theirWords([]), theirWords(null)], ["", ""]);
+  // what a rep counts under: the floor; with no floor in it, the first DI
+  assert.deepEqual(theirKeys([ev("di", "in"), ev("tech", "miss"), ev("getup", "in")]), ["no tech", "rolled in"]);
+  assert.deepEqual(theirKeys([ev("di", "away"), ev("di", "in")]), ["DI away"]);
+  assert.deepEqual(theirKeys(null), []);
+});
+
+test("training: the session's tally, with a row for each thing they did", () => {
+  const rep = (verdict, ...their) => ({ verdict, their });
+  const t = drillTally([rep("punished", ev("tech", "tech in place")), rep("missed", ev("tech", "tech away")), rep("punished", ev("tech", "tech in place")),
+                        rep("late", ev("tech", "miss"), ev("getup", "stand")), rep("got hit", ev("tech", "tech away")), rep("punished", ev("tech", "miss"), ev("getup", "stand")),
+                        rep(null)]);
+  assert.deepEqual([t.n, t.punished, t.late, t.missed, t.gotHit], [7, 3, 1, 1, 1]);
+  assert.ok(Math.abs(t.rate - 3 / 7) < 1e-9);
+  assert.deepEqual(t.rows, [{ key: "no tech", n: 2, punished: 1 }, { key: "stood up", n: 2, punished: 1 }, { key: "tech away", n: 2, punished: 0 }, { key: "tech in place", n: 2, punished: 2 }]);
+  assert.deepEqual(drillTally([]), { n: 0, punished: 0, late: 0, missed: 0, gotHit: 0, rate: null, rows: [] });
+});
+
+test("training: a rep's verdict for the big line", () => {
+  let v = verdictOf({ verdict: "punished", hit_after: 12, hits: 3, true_hits: 2, damage: 34.4, kill: true, ended: "kill", their: [ev("tech", "tech away")] });
+  assert.deepEqual(v, { verdict: "punished", title: "Punished", cls: "good", detail: "Kill · 34% · 3 hits, 2 true", their: "tech away" });
+  v = verdictOf({ verdict: "punished", hit_after: 9, hits: 1, true_hits: 1, damage: 6, kill: false, ended: "escaped", their: [] });
+  assert.deepEqual([v.detail, v.their], ["6%", ""]);
+  v = verdictOf({ verdict: "late", hit_after: 61, hits: 1, true_hits: 0, damage: 14, kill: false, ended: "escaped" });
+  assert.deepEqual([v.title, v.cls, v.detail], ["Late", "warn", "14% · first hit 61 frames after you could move"]);
+  assert.equal(verdictOf({ verdict: "late", hit_after: 1, hits: 1, damage: 3 }).detail, "3% · first hit 1 frame after you could move");
+  assert.deepEqual([verdictOf({ verdict: "missed", hits: 0, damage: 0, ended: "escaped" }).detail, verdictOf({ verdict: "missed", hits: 0, damage: 0, ended: "time" }).detail], ["They got away", "Time ran out"]);
+  v = verdictOf({ verdict: "got hit", hits: 0, damage: 0, ended: "you were hit" });
+  assert.deepEqual([v.title, v.cls, v.detail], ["Got hit", "bad", "They hit you first"]);
+  assert.deepEqual(verdictOf(null), { verdict: null, title: "Done", cls: "", detail: "", their: "" });       // an attempt without a verdict
+});
+
+const tr = (i, group, verdict, more = {}) => ({ i, label: `${group} → x`, group, punish: { verdict, hit_after: null, damage: 0, kill: false, their: [], ...more } });
+test("training: the master's tries summed up", () => {
+  let l = triesLine([tr(0, "shine", "punished", { hit_after: 17, damage: 27.3 }), tr(1, "shine", "punished", { hit_after: 18, damage: 43.2, kill: true }),
+                     tr(2, "grab", "late", { hit_after: 215, damage: 9 }), tr(3, "dash", "missed")]);
+  assert.deepEqual([l.n, l.punished, l.late, l.after, l.dealt, l.kills], [4, 2, 1, 18, 20, 1]);          // the middle hit, not the average (one late hit doesn't move it)
+  assert.equal(l.text, "2 of 4 punished, 1 late; first hit typically after 18 frames; 20% on average; 1 kill");
+  assert.equal(triesLine([tr(0, "a", "missed"), tr(1, "a", "got hit")]).text, "0 of 2 punished; 0% on average");
+  assert.equal(triesLine([tr(0, "a", "punished", { hit_after: 1, damage: 12, kill: true })]).text, "punished, first hit after 1 frame, 12%, kill");
+  assert.equal(triesLine([tr(0, "a", "missed")]).text, "missed, 0%");
+  assert.equal(triesLine([{ i: 0 }]).text, "missed, 0%");            // (a try without a verdict: an older server)
+});
+
+test("training: how far one of the master's tries is watched", () => {
+  const j = { frame: 744, horizon: 480 };
+  assert.equal(tryEnd(j, { punish: { hit_after: 47, their: [{ frame: 727 }, { frame: 756 }, { frame: 791 }] } }), 744 + 47 + 75);     // a moment after the last thing in it
+  assert.equal(tryEnd(j, { punish: { hit_after: 51, their: [{ frame: 934 }] } }), 934 + 75);
+  assert.equal(tryEnd(j, { punish: { hit_after: null, their: [] } }), 744 + 120);                  // nothing happened: two seconds
+  assert.equal(tryEnd(j, { first_hit: 300 }), 744 + 375);
+  assert.equal(tryEnd(j, { punish: { hit_after: 470, their: [] } }), 744 + 480);                   // never past the longest a try can be
+});
+
+test("training: the master's tries by what they did, then by the master's first move, best first", () => {
+  const away = [ev("di", "in"), ev("tech", "tech away")], place = [ev("tech", "tech in place")];
+  const g = groupTries([tr(0, "dash", "missed", { their: away }), tr(1, "shine", "punished", { their: away, damage: 10, hit_after: 9 }),
+                        tr(2, "shine", "punished", { their: away, damage: 30, hit_after: 8, kill: true }), tr(3, "grab", "late", { their: away, damage: 12, hit_after: 40 }),
+                        tr(4, "shine", "punished", { their: place, damage: 8, hit_after: 5 })]);
+  assert.deepEqual(g.map((s) => [s.their, s.tries.length, s.line.punished]), [["tech away", 4, 2], ["tech in place", 1, 1]]);       // what they did most often first
+  assert.deepEqual(g[0].groups.map((x) => [x.label, x.tries.map((o) => o.i), x.line.punished]), [["shine", [2, 1], 2], ["grab", [3], 0], ["dash", [0], 0]]);
+  assert.deepEqual(groupTries([]), []);
+  assert.equal(groupTries([{ i: 0, label: "wait" }])[0].groups[0].label, "wait");        // no group, no verdict: still listed
 });

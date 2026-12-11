@@ -11,8 +11,8 @@
 //   DRILL_TEST_SHOTS    where a failing test's screenshot goes (default: the temp folder)
 //   DRILL_TEST_FULL=1   also wait for the pattern report to finish (minutes)
 //   DRILL_TEST_TRACE=1  a failing test also prints the viewer's last messages and the keys pressed
-//   DRILL_TEST_PAGE     a folder with another copy of the page's own files (index.html, app.js, pad.js,
-//                       logic.js, app.css), served instead of drill/web's: to see a test fail on an older page
+//   DRILL_TEST_PAGE     a folder with another copy of the page's own files (index.html, app.js, ui.js, train.js,
+//                       pad.js, logic.js, app.css), served instead of drill/web's: to see a test fail on an older page
 // Every test also fails on any console error or uncaught exception in the page or the viewer.
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
@@ -20,7 +20,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { prerequisites, startServer, launchBrowser, sleep } from "./harness.mjs";
-import { liveSpeeds, punishText, SURPRISE } from "../../web/logic.js";
+import { liveSpeeds, punishText, hitHash, originalLine, masterLine, count } from "../../web/logic.js";
 
 const env = process.env;
 const missing = env.DRILL_TEST_URL ? [] : prerequisites();
@@ -70,7 +70,7 @@ describe("Drill page", { skip: missing.length ? `can't run here: ${missing.join(
   });
 
   // the tests that need the 3D view to keep up with the game as it plays
-  const REALTIME = /^(game view: frame steps|game view: quick presses|test this move|try it yourself|practice|try this yourself|lab:|punish practice)/;
+  const REALTIME = /^(game view: frame steps|game view: quick presses|test this move|try it yourself|practice|try this yourself|lab:|drill)/;
   const leftover = [];    // attempts a test started that its page no longer knows (it reloaded)
   // a page on `hash`, and its end: no console errors, closed. A failing test leaves a screenshot.
   async function run(t, hash, fn, opt = {}) {
@@ -79,7 +79,7 @@ describe("Drill page", { skip: missing.length ? `can't run here: ${missing.join(
     pages.add(p);
     if (opt.before) await opt.before(p);
     if (env.DRILL_TEST_TRACE) await p.init(`if (window === window.top) { window.__trace = []; const t = () => Math.round(performance.now()); window.addEventListener("message", (e) => { const m = e.data || {}; if (!(m.type === "frame" && m.running)) window.__trace.push("v:" + m.type + " " + (m.type === "frame" ? m.frame : m.url || m.error || "") + " @" + t()); }); window.addEventListener("keydown", (e) => window.__trace.push("key " + e.key + " @" + t() + " page " + ((document.querySelector("#clock")?.innerText.match(/frame (-?\\d+)/) || [])[1])), true); }`);
-    if (env.DRILL_TEST_PAGE) await p.route(/^https?:\/\/[^/]+\/(index\.html|app\.js|pad\.js|iso\.js|logic\.js|app\.css)?(#.*)?$/, async ({ url }) => {
+    if (env.DRILL_TEST_PAGE) await p.route(/^https?:\/\/[^/]+\/(index\.html|app\.js|ui\.js|train\.js|pad\.js|iso\.js|logic\.js|app\.css)?(#.*)?$/, async ({ url }) => {
       const name = new URL(url).pathname.slice(1) || "index.html", file = path.join(env.DRILL_TEST_PAGE, name);
       if (!fs.existsSync(file)) return { status: 404, text: "not in DRILL_TEST_PAGE" };
       return { text: fs.readFileSync(file, "utf8"), type: name.endsWith(".js") ? "text/javascript" : name.endsWith(".css") ? "text/css" : "text/html; charset=utf-8" };
@@ -157,29 +157,23 @@ describe("Drill page", { skip: missing.length ? `can't run here: ${missing.join(
     }
     // one where they can tech, if there is one (a tech is locked out when they pressed shield shortly before the hit)
     for (const k of found.slice(0, 5)) {
-      try { const j = await srv.api("/api/live", { game: k.g.id, frame: 0, defend: { start: k.move.script_start, di: "none", tech: "in place", getup: null } }); await srv.api(`/api/live/${j.id}/stop`, {}).catch(() => {}); return (kd = k); }
+      try { const j = await srv.api("/api/live", { game: k.g.id, frame: 0, defend: { start: k.move.script_start, di: "none", tech: "in place", getup: "mix" } }); await srv.api(`/api/live/${j.id}/stop`, {}).catch(() => {}); return (kd = k); }
       catch (e) { if (e.status !== 400) throw e; }
     }
     return (kd = found[0] || null);
   }
-  const NO_KD = "none of the games here has a missed tech after one of the player's hits";
   const lead = (g, c) => Math.max(g.frame0, c.start_frame - 60);      // where a punish row puts the viewer
   // a punish row and one of its moves (the list scrolls)
   const punRow = async (p, c) => { await p.eval(`document.querySelector('#punList .pun[data-s="${c.start_frame}"]').scrollIntoView({ block: "center" })`); await p.click(`#punList .pun[data-s="${c.start_frame}"] .punrow`); };
   const punMove = async (p, m, what = "") => { await p.eval(`document.querySelector('#punList .punmove[data-m="${m.script_start}"]').scrollIntoView({ block: "center" })`); await p.click(`#punList .punmove[data-m="${m.script_start}"] ${what}`, what ? {} : { fx: 0.9, fy: 0.2 }); };
-  // the practice panel's choices
-  const choose = async (p, c) => { for (const [k, v] of Object.entries(c)) await p.click(`.choice[data-k="${k}"] [data-v="${v}"]`); };
-  const chosen = (p) => p.eval(`Object.fromEntries([...document.querySelectorAll(".choice")].map((g) => [g.dataset.k, g.querySelector(".on")?.dataset.v]))`);
-  // the page's requests that the server refused (the browser logs each as a console error)
-  const refusals = (p) => { const e = p.takeErrors(); assert.ok(e.every((x) => /status of 400/.test(x.text)), `console errors: ${JSON.stringify(e.map((x) => x.text))}`); return e.length; };
-  const punResult = (p, n = 1, timeout = 120000) => p.waitFor(`!!document.querySelector(".punHead") && window.__api.filter((r) => r.url === "/api/live" && r.status === 200).length >= ${n}`, { timeout: timeout * slow, what: `the result of rep ${n}` });
   const noStuckViewer = (p) => p.eval(`!/isn't responding/.test(document.querySelector("#opts")?.innerText || "")`);
 
   // ── setup, library ─────────────────────────────────────────────────────────────────────────
-  it("opens straight to the library; filters; a game that can't be reviewed says why", T, (t) => run(t, "", async (p) => {
+  it("library: Your games in the top bar; filters; a game that can't be reviewed says why", T, (t) => run(t, "#/games", async (p) => {
     await p.waitFor(`document.querySelectorAll(".game").length > 0`, { timeout: 30000 });
     const head = await p.text(".libhead");
     assert.match(head, /\d+ games · \d+ ready to review/);
+    assert.equal(await p.text(".mainnav a.on"), "Your games");
     const all = await p.count(".game");
     const chips = await p.eval(`[...document.querySelectorAll(".chip")].map((c) => c.innerText)`);
     assert.equal(chips[0], "All");
@@ -202,12 +196,13 @@ describe("Drill page", { skip: missing.length ? `can't run here: ${missing.join(
       await p.waitText("#view h1", /Can't review this game/);
       assert.ok((await p.text("#view")).includes(tiny.unsupported));
     }
-    await p.hash("#/");
+    await p.clickText(".mainnav a", /^Your games$/);          // back to the list by the top bar
     await p.click(`.game[href="#/game/${A.id}"]`);
     await viewerUp(p);
+    assert.equal(await p.text(".mainnav a.on"), "Your games");
   }));
 
-  it("library: 'Show 400 more' with many games", T, (t) => run(t, "", async (p) => {
+  it("library: 'Show 400 more' with many games", T, (t) => run(t, "#/games", async (p) => {
     await p.waitFor(`document.querySelectorAll(".game").length === 400`, { timeout: 30000 });
     assert.match(await p.text("#view"), /Showing the newest 400 of 950\./);
     await p.click("#more");
@@ -224,14 +219,16 @@ describe("Drill page", { skip: missing.length ? `can't run here: ${missing.join(
 
   it("library: a replay saved since the last look shows up", T, async (t) => {
     if (!srv.dir) return t.skip("needs its own server (DRILL_TEST_URL is set)");
-    await run(t, "", async (p) => {
+    await run(t, "#/games", async (p) => {
       await p.waitFor(`document.querySelectorAll(".game").length > 0`, { timeout: 30000 });
       const n = await p.count(".game");
       const src = path.join(srv.dir, A.file), copy = path.join(srv.dir, "Game_20300101T000000.slp");
       fs.copyFileSync(src, copy);
       t.after(() => fs.rmSync(copy, { force: true }));
       await p.hash("#/setup"); await p.waitText("#view h1", /Set up Drill/);
-      await p.clickText("#go", /Open my games/);        // opening the library looks for new replays
+      await p.clickText("#go", /Done/);                 // back at the front page
+      await p.waitFor(`!!document.querySelector(".train")`, { what: "the Train page after setup" });
+      await p.clickText(".mainnav a", /^Your games$/);  // opening the library looks for new replays
       await p.waitFor(`document.querySelectorAll(".game").length === ${n + 1}`, { timeout: 30000, what: "the new replay in the list" });
     });
     await srv.api("/api/rescan", {});
@@ -259,11 +256,13 @@ describe("Drill page", { skip: missing.length ? `can't run here: ${missing.join(
       await p.eval(`(() => { const s = document.querySelector("#me"); s.value = ${JSON.stringify(other)}; s.dispatchEvent(new Event("change")); })()`);
       await p.waitFor(`document.querySelector("#me")?.value === ${JSON.stringify(other)} && !document.querySelector("#go").disabled`);
       await p.click("#go");
+      await p.waitFor(`!!document.querySelector(".train")`, { what: "the Train page after setup" });
+      await p.hash("#/games");
       await p.waitFor(`document.querySelector(".libhead")?.innerText.includes(${JSON.stringify(other)})`, { timeout: 20000, what: "the other player's library" });
       await srv.api("/api/config", { me });
       await p.eval(`location.reload()`);
       await p.waitFor(`document.querySelector(".libhead")?.innerText.includes(${JSON.stringify(me)})`, { timeout: 20000 });
-    } else { await p.click("#go"); await p.waitFor(`!!document.querySelector(".libhead")`); }
+    } else { await p.click("#go"); await p.waitFor(`!!document.querySelector(".train")`); await p.hash("#/games"); await p.waitFor(`!!document.querySelector(".libhead")`); }
   }));
 
   it("setup is shown when the replay folder is gone, and 'Can't reach Drill' when the server is", T, (t) => run(t, "", async (p) => {
@@ -394,7 +393,7 @@ describe("Drill page", { skip: missing.length ? `can't run here: ${missing.join(
       await p.waitFor(`!document.querySelector("#ask").disabled && document.querySelector("#prog").hidden && (document.querySelectorAll("#opts .opt[data-g]").length > 0 || !document.querySelector("#toast").hidden)`,
         { timeout: 120000 * slow, what: `an answer or a message when asking at frame ${f}` });
       p.takeErrors().forEach((e) => assert.match(e.text, /\/api\//, `only a refused request may be logged: ${e.text}`));
-      await p.hash("#/"); await p.waitFor(`document.querySelectorAll(".game").length > 0`);
+      await p.hash("#/games"); await p.waitFor(`document.querySelectorAll(".game").length > 0`);
     }
   }));
 
@@ -479,7 +478,7 @@ describe("Drill page", { skip: missing.length ? `can't run here: ${missing.join(
     // leave mid-request
     await p.key("m");
     await p.waitFor(`window.__api.filter((r) => r.url === "/api/branch" && r.json).length === ${asked + 1}`);
-    await p.hash("#/");
+    await p.hash("#/games");
     await p.waitFor(`document.querySelectorAll(".game").length > 0`);
     const third = (await p.posts(/^\/api\/branch$/))[asked].json.id;
     for (let i = 0; i < 50 && (await srv.api(`/api/job/${third}`)).state !== "cancelled"; i++) await sleep(100);
@@ -927,18 +926,17 @@ describe("Drill page", { skip: missing.length ? `can't run here: ${missing.join(
       const f = await pageFrame(p);
       await p.key("ArrowRight"); await p.key("ArrowRight");
       assert.equal(await viewerFollows(p), f + 2);
-      // a link to a hit opens its row and the practice panel; Esc leaves the viewer a second before the punish
-      if (K) {
-        await p.hash(`#/game/${g.id}?punish=${K.move.script_start}`);
-        await p.waitFor(`!!document.querySelector(".liveGo")`, { timeout: 60000, what: "the practice panel from the link" });
+      // a link to a hit opens its row with that hit chosen, a second before the punish; it starts nothing
+      if (c.moves.length) {
+        const m = c.moves[0];
+        await p.hash(`#/game/${g.id}?punish=${m.script_start}`);
+        await p.waitFor(`+document.querySelector("#punList .punmove.on")?.dataset.m === ${m.script_start}`, { timeout: 60000, what: "the hit of the link, chosen" });
         await viewerUp(p);
-        assert.match(await liveText(p), new RegExp(`Your ${K.move.name} on them at ${Math.round(K.move.victim_pct)}%`, "i"));
-        assert.equal(await p.eval(`+document.querySelector("#punList .pun.open").dataset.s`), K.conv.start_frame);
-        assert.equal(await p.eval(`+document.querySelector("#punList .punmove.on").dataset.m`), K.move.script_start);
-        await p.key("Escape");
-        await p.waitFor(`!document.querySelector(".live")`);
-        assert.equal(await viewerFollows(p), lead(g, K.conv));
-        assert.equal((await p.posts(/^\/api\/live$/)).length, 0, "nothing was started");
+        assert.equal(await p.eval(`+document.querySelector("#punList .pun.open").dataset.s`), c.start_frame);
+        assert.match(await p.text("#punList .punmove.on"), /Practice from this hit/);
+        assert.equal(await viewerFollows(p), lead(g, c));
+        assert.equal(await p.exists(".live"), false);
+        assert.equal((await p.posts(/^\/api\/(live|branch)$/)).length, 0, "nothing was started");
       }
       // a link to a frame that is no hit of the player's says so
       await p.hash(`#/game/${g.id}?punish=999999`);
@@ -947,227 +945,467 @@ describe("Drill page", { skip: missing.length ? `can't run here: ${missing.join(
     });
   });
 
-  it("punishes: see what the master does against the chosen option; a refusal stays in the panel", T, async (t) => {
-    const K = await knockdown();
-    if (!K) return t.skip(NO_KD);
-    await run(t, `#/game/${K.g.id}?punish=${K.move.script_start}`, async (p) => {
-      await p.waitFor(`!!document.querySelector(".liveGo")`, { timeout: 60000, what: "the practice panel" });
-      await viewerUp(p);
-      // not for Surprise me: it needs one option
-      await choose(p, { di: "none", floor: "surprise" });
-      assert.equal(await p.eval(`document.querySelector(".liveMaster").disabled`), true);
-      await choose(p, { floor: "miss", getup: "bot" });
-      assert.equal(await p.eval(`document.querySelector(".liveMaster").disabled`), false);
-      await p.click(".liveMaster");
-      await p.waitFor(`!!document.querySelector("#punTries") && document.querySelector("#prog").hidden`, { timeout: 180000 * slow, what: "the master's tries" });
-      const [post] = await p.posts(/^\/api\/branch$/);
-      assert.deepEqual(post.body, { game: K.g.id, k: 16, horizon: 0, defend: { start: K.move.script_start, di: "none", tech: "miss", getup: null } });
-      assert.equal((await p.posts(/^\/api\/live$/)).length, 0, "no attempt was started");
-      assert.equal(await p.exists(".live"), false);
-      const job = await srv.api(`/api/job/${post.json.id}`);
-      const head = await p.text("#punTries");
-      assert.ok(head.includes(`after your ${K.move.name} at ${tenth(K.move.frame)}, against: DI none; no tech.`), head);
-      const hit = job.options.filter((o) => o.first_hit != null).length;
-      assert.ok(head.includes(`${job.options.length} tries: ${hit} of ${job.options.length} hit them`), head);
-      // grouped by the master's first move: each group says how many of its tries hit, how soon, and the damage
-      const groups = await p.eval(`[...document.querySelectorAll("#opts .opt[data-g]")].map((el) => ({ label: el.querySelector(".lbl").innerText, line: el.querySelector(".hitline").innerText, tries: +(el.innerText.match(/(\\d+) of \\d+ tries/) || [])[1] }))`);
-      assert.ok(groups.length >= 1);
-      assert.equal(groups.reduce((n, x) => n + x.tries, 0), job.options.length);
-      for (const x of groups) assert.match(x.line, x.tries === 1 ? /^(hit them after \d+ frames?|never hit them), \d+% dealt$/ : /^\d+ of \d+ hit them(, typically after \d+ frames?)?; \d+% dealt on average$/);
-      const first = groups[0], its = job.options.filter((o) => (o.group || o.label) === first.label);
-      if (its.length === first.tries && first.tries > 1) assert.ok(first.line.startsWith(`${its.filter((o) => o.first_hit != null).length} of ${its.length} hit them`), first.line);
-      // the first group's best try plays over the game, from just before the hit; another try of it; another group
-      await p.waitFor(`document.querySelector("#opts .opt.focus")?.dataset.g === "0" && window.__v.running`, { timeout: 20000, what: "the first try playing" });
-      assert.match(await p.text("#opts .opt.focus"), /this try (hit them after \d+ frames?|never hit them), \d+% dealt/);
-      if (first.tries > 1) { await p.click(`#opts .opt.focus [data-step="1"]`); assert.match(await p.text("#opts .opt.focus"), /try 2 of/); }
-      if (groups.length > 1) { await p.click(`#opts .opt[data-g="1"] .lbl`); await p.waitFor(`document.querySelector("#opts .opt.focus")?.dataset.g === "1"`); }
-      const fr = (await p.viewer()).frame;
-      assert.ok(fr >= K.move.script_start - 21 && fr <= job.frame + job.horizon + 1, `the viewer is inside the try (${fr})`);
-      // Esc: back to the plain game, the tries still listed; Practice it yourself opens the panel with the same option
-      await p.key("Escape");
-      await p.waitFor(`!window.__v.running && !document.querySelector("#opts .opt.focus")`, { what: "the try let go" });
-      await p.click("#punPractice");
-      await p.waitFor(`!!document.querySelector(".liveGo")`, { timeout: 20000, what: "the practice panel" });
-      assert.deepEqual(await chosen(p), { di: "none", floor: "miss", getup: "bot" });
-      await p.key("Escape");
-      await p.waitFor(`!!document.querySelector("#punTries")`, { what: "the tries listed again" });
+  // ── Train: the front page ──────────────────────────────────────────────────────────────────
+  // the front page's numbers, as /api/train gives them (stubbed: a library of 2,104 games)
+  const opps = [["FALCO", "Falco", 5210, 0.18], ["FOX", "Fox", 3120, 0.27], ["MARTH", "Marth", 1502, 0.31], ["SHEIK", "Sheik", 990, 0.22], ["CPTFALCON", "Captain Falcon", 801, 0.29],
+                ["PEACH", "Peach", 640, 0.2], ["PUFF", "Jigglypuff", 412, 0.33], ["DOC", "Dr. Mario", 300, 0.25]].map(([char, name, total, rate]) => ({ char, name, total, rate }));
+  const TRAIN = {
+    ready: true, indexed: 2104, games: 2104,
+    kinds: [
+      { kind: "techchase", name: "Tech chases", blurb: "Your hit puts them on the floor. Cover the tech or the getup.", total: 12975, punished: 3114, late: 2595, none: 7266, rate: 0.24,
+        graded: 90, real: 41, grading: true, by_opp: opps, packs: [{ char: "SHEIK", name: "Sheik", total: 48 }, { char: "YOSHI", name: "Yoshi", total: 51 }],
+        by_move: [{ move: "down throw", total: 4000, rate: 0.31 }, { move: "down air", total: 2500, rate: 0.2 }],
+        by_their: [{ their: "tech in place", total: 3000, rate: 0.4 }, { their: "tech away", total: 2800, rate: 0.12 }] },
+      { kind: "followup", name: "Follow-ups", blurb: "Your hit lands and you are free in time. Hit them again before they get out.", total: 20110, punished: 9050, late: 4022, none: 7038, rate: 0.45,
+        graded: 0, real: 0, grading: false, by_opp: opps.slice(0, 2), by_move: [{ move: "shine", total: 6000, rate: 0.65 }] },
+      { kind: "missed", name: "Openings", blurb: "They roll, spot dodge, miss a grab or whiff a smash next to you. Punish it.", total: 0, punished: 0, late: 0, none: 0, rate: 0, by_opp: [], by_move: [] },
+    ],
+    practice: { reps: 40, by_kind: { techchase: { reps: 40, punished: 22, rate: 0.55 } }, recent: [] },
+  };
+  // a page whose drill and Train choices are as on a first visit
+  const fresh = (p) => p.init(`if (window === window.top && !sessionStorage.getItem("__fresh")) { sessionStorage.setItem("__fresh", "1"); for (const k of ["drillOpts", "drillStay", "trainSel"]) localStorage.removeItem(k); }`);
+  const cardText = (p, n) => p.eval(`document.querySelectorAll(".kind")[${n}].innerText`);
+  const startText = (p, n) => p.eval(`document.querySelectorAll(".kind .start")[${n}].innerText.replace(/\\s+/g, " ")`);
+
+  it("train home: opens to the cards with the player's numbers; pick an opponent and a move; Start", T, (t) => {
+    const decks = [];
+    return run(t, "", async (p) => {
+      await p.waitFor(`document.querySelectorAll(".kind").length === 3`, { timeout: 30000, what: "the three cards" });
+      assert.equal(await p.text(".mainnav a.on"), "Train");
+      assert.equal(await p.text("#indexing"), "2,104 games read");
+      // a card: the name, the real numbers, the split by opponent, by move and by what they did, what was practiced
+      let c = await cardText(p, 0);
+      for (const part of ["Tech chases", "Cover the tech or the getup", "24%", "You punished 24% of 12,975", "punished 3,114", "late 2,595", "nothing 7,266",
+                          "Falco", "18%", "5,210", "down throw", "31%", "tech away", "12%", "41 real drops found so far", "still checking", "Practiced: 40 reps, 55% punished"])
+        assert.ok(c.includes(part), `the card says ${JSON.stringify(part)}: ${JSON.stringify(c)}`);
+      c = await cardText(p, 1);
+      for (const part of ["Follow-ups", "You punished 45% of 20,110", "shine"]) assert.ok(c.includes(part), `${part}: ${c}`);
+      assert.ok(!/real drop|Practiced/.test(c), "nothing graded, nothing practiced: no line for it");
+      // a kind with nothing in the games can't be started
+      assert.match(await cardText(p, 2), /None in your games yet/);
+      assert.equal(await p.eval(`document.querySelectorAll(".kind .start")[2].disabled`), true);
+      // the opponents: the six most common, the rest behind "Show all"
+      const rows = (what) => p.eval(`[...document.querySelectorAll('.kind')[0].querySelectorAll('.split[data-what="${what}"] .srow')].map((r) => r.querySelector(".nm").innerText)`);
+      assert.deepEqual(await rows("opp"), opps.slice(0, 6).map((o) => o.name));
+      await p.clickText(".kind .more", /Show all 8/);
+      assert.deepEqual(await rows("opp"), opps.map((o) => o.name));
+      // pick an opponent, a move, and everything instead of the drops: the Start button says what it starts
+      assert.equal(await startText(p, 0), "Start Dropped tech chases");
+      await p.clickText(`.kind .split[data-what="opp"] .srow`, /Dr\. Mario/);
+      await p.clickText(`.kind .split[data-what="move"] .srow`, /down air/);
+      assert.equal(await startText(p, 0), "Start Dropped tech chases vs Dr. Mario · down air");
+      await p.clickText(".kind .chip", /^Everything$/);
+      assert.equal(await startText(p, 0), "Start All tech chases vs Dr. Mario · down air");
+      assert.deepEqual(await p.eval(`[...document.querySelectorAll(".kind")[0].querySelectorAll(".srow.on .nm")].map((e) => e.innerText)`), ["Dr. Mario", "down air"]);
+      // what they did is only shown, not picked
+      assert.equal(await p.eval(`[...document.querySelectorAll('.kind .split[data-what="their"] .srow')].every((r) => r.disabled)`), true);
+      // the pick is kept; a second click on a row takes it back
+      await p.eval(`location.reload()`);
+      await p.waitFor(`document.querySelectorAll(".kind").length === 3`);
+      assert.equal(await startText(p, 0), "Start All tech chases vs Dr. Mario · down air");
+      await p.clickText(`.kind .split[data-what="move"] .srow`, /down air/);
+      assert.equal(await startText(p, 0), "Start All tech chases vs Dr. Mario");
+      // Start: the drill on that kind and opponent, and its deck is asked for with them
+      await p.click(".kind .start");
+      await p.waitFor(`location.hash === "#/train/techchase?opp=DOC&only=all"`, { what: "the drill's route" });
+      await p.waitText("#view h1", /Nothing to practice here/);
+      const q = new URL(decks[0]).searchParams;
+      assert.deepEqual([q.get("kind"), q.get("opp"), q.get("move"), q.get("only"), q.get("n")], ["techchase", "DOC", null, "all", "30"]);
       assert.equal((await p.posts(/^\/api\/live$/)).length, 0);
-      // an option that can't happen at a hit: the server's sentence is shown in the panel, which stays
-      const no = await refused(K);
-      if (no) {
-        await p.hash(`#/game/${K.g.id}?punish=${no.move.script_start}`);
-        await p.waitFor(`!!document.querySelector(".liveGo")`, { timeout: 60000, what: "the practice panel" });
-        await choose(p, { di: "recorded", floor: "in place" });
-        await p.click(".liveMaster");
-        await p.waitFor(`!!document.querySelector(".punNote")`, { timeout: 60000, what: "the server's sentence" });
-        assert.equal(await p.text(".punNote"), no.error);
-        assert.equal(await p.exists(".liveGo"), true);
-        assert.equal(await p.eval(`document.querySelector(".liveMaster").disabled`), false);
-        assert.equal(refusals(p), 1);
-        await p.key("Escape");
-      }
-    });
+      await p.clickText("#view a.btn", /Back to Train/);
+      await p.waitFor(`document.querySelectorAll(".kind").length === 3`);
+      // opponents from the bot games (practice packs), marked as such: one of them instead of one's own games
+      assert.match(await cardText(p, 0), /FROM BOT GAMES\s+Sheik 48\s+Yoshi 51/i);
+      assert.equal(await p.count(`.kind .split[data-what="pack"]`), 1, "only the kind that has packs shows them");
+      await p.clickText(`.kind .split[data-what="pack"] .chip`, /Sheik/);
+      assert.equal(await startText(p, 0), "Start Tech chases vs Sheik · bot games");
+      assert.deepEqual(await p.eval(`[...document.querySelectorAll(".kind")[0].querySelectorAll(".split .on")].map((e) => e.innerText.replace(/\\s+/g, " "))`), ["Sheik 48"], "the Sheik of the bot games, not the one of the player's games");
+      await p.click(".kind .start");
+      await p.waitFor(`location.hash === "#/train/techchase?opp=SHEIK&src=pack"`, { what: "the drill on the pack" });
+      await p.waitText("#view h1", /Nothing to practice here/);
+      assert.match(await p.text("#crumbs"), /Tech chases\s+vs Sheik\s+· bot games/);
+      const pq = new URL(decks[1]).searchParams;
+      assert.deepEqual([pq.get("kind"), pq.get("opp"), pq.get("src"), pq.get("only")], ["techchase", "SHEIK", "pack", null]);
+      // back; picking an opponent of one's own games lets go of the pack
+      await p.clickText("#view a.btn", /Back to Train/);
+      await p.waitFor(`document.querySelectorAll(".kind").length === 3`);
+      assert.equal(await startText(p, 0), "Start Tech chases vs Sheik · bot games");
+      await p.clickText(`.kind .split[data-what="opp"] .srow`, /Falco/);
+      assert.equal(await startText(p, 0), "Start All tech chases vs Falco");
+      // the keyboard: the arrows go from card to card, Enter starts the one in focus
+      await p.eval(`location.reload()`);
+      await p.waitFor(`document.querySelectorAll(".kind").length === 3`);
+      assert.equal(await p.eval(`[...document.querySelectorAll(".kind")].findIndex((k) => k.classList.contains("focus"))`), 0);
+      await p.key("ArrowRight");
+      assert.equal(await p.eval(`[...document.querySelectorAll(".kind")].findIndex((k) => k.classList.contains("focus"))`), 1);
+      await p.key("Enter");
+      await p.waitFor(`location.hash === "#/train/followup"`, { what: "the second card's drill" });
+      await p.waitText("#view h1", /Nothing to practice here/);
+      assert.equal(new URL(decks[2]).searchParams.get("only"), "dropped");
+      // the games are one click away, and nothing of them is gone
+      await p.clickText(".mainnav a", /^Your games$/);
+      await p.waitFor(`document.querySelectorAll(".game").length > 0`, { timeout: 30000 });
+      assert.equal(await p.text(".mainnav a.on"), "Your games");
+      await p.clickText(".mainnav a", /^Train$/);
+      await p.waitFor(`document.querySelectorAll(".kind").length === 3`);
+    }, { before: async (p) => {
+      await fresh(p);
+      await p.route(/\/api\/train$/, async () => ({ json: TRAIN }));
+      await p.route(/\/api\/train\/deck/, async ({ url }) => { decks.push(url); return { json: { total: 0, real: 0, items: [] } }; });
+    } });
   });
 
-  // a hit of the player's in the knockdown's game at which a tech can't happen (the server refuses it), and its sentence
-  let nofloor;
-  async function refused(K) {
-    if (nofloor !== undefined) return nofloor;
-    nofloor = null;
-    const hits = K.convs.filter((c) => c.by === "me" && !c.laser_only).flatMap((c) => c.moves.filter((m) => !m.floor && m.script_start > 200 && m.attacker_free).map((m) => ({ conv: c, move: m })));
-    for (const h of hits.slice(0, 6)) {
-      try { const j = await srv.api("/api/live", { game: K.g.id, frame: 0, defend: { start: h.move.script_start, di: "recorded", tech: "in place", getup: null } }); await srv.api(`/api/live/${j.id}/stop`, {}).catch(() => {}); }
-      catch (e) { if (e.status === 400) return (nofloor = { ...h, error: e.message }); throw e; }
-    }
-    return nofloor;
-  }
+  it("train home: the numbers grow while the games are being read; a server without practice says so", T, (t) => {
+    let mode = "reading";
+    const part = (f) => ({ ...TRAIN, ready: false, indexed: Math.round(2104 * f), kinds: TRAIN.kinds.map((k) => ({ ...k, total: Math.round(k.total * f), punished: Math.round(k.punished * f), late: Math.round(k.late * f), none: Math.round(k.none * f) })) });
+    return run(t, "", async (p) => {
+      await p.waitFor(`document.querySelectorAll(".kind").length === 3`, { timeout: 30000 });
+      assert.match(await p.text("#indexing"), /^Reading your games: 526 of 2,104\./);
+      assert.ok((await cardText(p, 0)).includes(`You punished 24% of ${count(Math.round(12975 * 0.25))}`), await cardText(p, 0));
+      assert.equal(await p.eval(`document.querySelectorAll(".kind .start")[0].disabled`), false, "a kind can be started before the reading is done");
+      // further on, then done: the page follows by itself
+      mode = "more";
+      await p.waitText("#indexing", /^Reading your games: 1,578 of 2,104\./, { timeout: 15000 });
+      mode = "done";
+      await p.waitText("#indexing", /^2,104 games read$/, { timeout: 15000 });
+      assert.ok((await cardText(p, 0)).includes("You punished 24% of 12,975"));
+      // a server from before punish practice
+      mode = "gone";
+      p.allow(/404/);
+      await p.eval(`location.reload()`);
+      await p.waitText("#view", /older version without punish practice/, { timeout: 30000 });
+      await p.clickText("#view a.btn", /Your games/);
+      await p.waitFor(`document.querySelectorAll(".game").length > 0`, { timeout: 30000 });
+    }, { before: async (p) => {
+      await fresh(p);
+      await p.route(/\/api\/train$/, async () => (mode === "gone" ? { status: 404, json: { error: "Not found" } } : { json: mode === "reading" ? part(0.25) : mode === "more" ? part(0.75) : TRAIN }));
+    } });
+  });
 
-  // a scripted floor option the server takes at the knockdown (a tech can be locked out there: then no tech, and they stand up)
-  let floorOpt;
-  async function scripted(K) {
-    if (floorOpt) return floorOpt;
-    for (const tech of ["in place", "left", "right"]) {
-      try { const j = await srv.api("/api/live", { game: K.g.id, frame: 0, defend: { start: K.move.script_start, di: "none", tech, getup: null } }); await srv.api(`/api/live/${j.id}/stop`, {}).catch(() => {}); return (floorOpt = { floor: tech, words: `tech ${tech}` }); }
-      catch (e) { if (e.status !== 400) throw e; }
+  // ── the drill screen ───────────────────────────────────────────────────────────────────────
+  // the real server's index of the test library, once it is read; a kind with at least 3 situations
+  // in it and those situations (everything, not only the drops: the grader is off here)
+  let dk;
+  async function drillKind() {
+    if (dk !== undefined) return dk;
+    dk = null;
+    let tr;
+    for (let i = 0; i < 600; i++) { tr = await srv.api("/api/train"); if (tr.ready && tr.games) break; await sleep(500); }
+    assert.ok(tr.ready && tr.games, `the server never finished reading the games: ${JSON.stringify(tr).slice(0, 300)}`);
+    for (const k of ["techchase", "followup", "missed"]) {
+      const d = await srv.api(`/api/train/deck?kind=${k}&only=all&n=500&seed=1`);
+      if (d.items.length >= 3) return (dk = { kind: k, name: tr.kinds.find((x) => x.kind === k)?.name, total: d.total, items: d.items, hash: `#/train/${k}?only=all` });
     }
-    return (floorOpt = { floor: "miss", getup: "stand", words: "no tech, then stood up" });
+    return dk;
   }
+  const NO_DK = "the games here have fewer than 3 situations of any kind";
+  const VERDICTS = ["punished", "late", "missed", "got hit"];
+  // the attempts the page started playing, in order: what was asked of the server for each
+  const played = (p) => p.eval(`(() => { const live = window.__api.filter((r) => r.url === "/api/live" && r.json && r.json.id);
+    return window.__api.filter((r) => /^\\/api\\/live\\/\\w+\\/go$/.test(r.url)).map((r) => { const id = r.url.split("/")[3], a = live.find((x) => x.json.id === id);
+      return a ? { id, game: a.body.game, keep: a.body.keep || null, ...a.body.defend } : { id }; }); })()`);
+  const repsDone = (p) => p.eval(`+(document.querySelector("#dTally")?.dataset.reps || 0)`);
+  const waitReps = (p, n, timeout = 90000) => p.waitFor(`+(document.querySelector("#dTally")?.dataset.reps || 0) >= ${n}`, { timeout: timeout * slow, what: `rep ${n} to reach its verdict` });
+  const waitPlayed = (p, n, timeout = 60000) => p.waitFor(`window.__api.filter((r) => /^\\/api\\/live\\/\\w+\\/go$/.test(r.url)).length >= ${n}`, { timeout: timeout * slow, what: `attempt ${n} to start` });
+  const hud = (p) => p.eval(`(() => { const h = document.querySelector("#hud"); return h && !h.hidden ? { cls: h.className, text: h.innerText } : null; })()`);
+  // the drill stopped, and nothing of it is left running on the server
+  async function stopDrill(p) {
+    await p.key("Escape");
+    await p.waitFor(`document.querySelector("#hud").classList.contains("paused")`, { what: "the drill to stop" });
+  }
+  const noStuckDrill = async (p) => assert.ok(!/isn't responding/.test((await hud(p))?.text || ""), "the viewer took the rep");
 
-  it("punish practice: a rep against a scripted tech runs to a result; Again; Change what they do", T, async (t) => {
-    const K = await knockdown();
-    if (!K) return t.skip(NO_KD);
-    const opt = await scripted(K), want = { di: "none", floor: opt.floor, ...(opt.getup ? { getup: opt.getup } : {}) };
-    await run(t, `#/game/${K.g.id}`, async (p) => {
+  it("drill: three reps follow each other by themselves, each to a verdict; the tally; Esc stops", T, async (t) => {
+    const K = await drillKind();
+    if (!K) return t.skip(NO_DK);
+    await run(t, K.hash, async (p) => {
+      await p.waitFor(`!!document.querySelector("#dBar")`, { timeout: 60000, what: "the drill screen" });
+      assert.equal(await p.text(".mainnav a.on"), "Train");
+      assert.ok((await p.text("#crumbs")).includes(K.name));
+      // the first rep: the lead-in says what is coming, then it is the player's
+      const leadIn = await p.waitFor(`(() => { const h = document.querySelector("#hud"); return h.classList.contains("lead") ? h.innerText : null; })()`, { timeout: 120000 * slow, what: "the first rep's lead-in" });
+      const first = (await played(p))[0], item = K.items.find((x) => x.start === first.start && x.game === first.game);
+      assert.ok(item, `the first rep is one of the deck's situations: ${JSON.stringify(first)}`);
+      assert.match(leadIn, /get ready/i);
+      assert.ok(leadIn.includes(`${item.opp_name} at ${Math.round(item.pct)}%`), leadIn);
+      // the side says the situation, and what the player did there in the real game
+      const sit = await p.text("#dSit");
+      for (const part of [`${item.opp_name} at ${Math.round(item.pct)}%`, item.move, item.stage, "In your game", originalLine(item.original), "Open the game"]) assert.ok(sit.includes(part), `${JSON.stringify(part)} in ${JSON.stringify(sit)}`);
+      assert.equal(await p.exists("#dMaster"), false, "a situation the master hasn't been through says nothing of it");
+      assert.match(await p.text("#dPos"), new RegExp(`^1 of ${Math.min(30, K.items.length)}${K.total > 30 ? ` · ${K.total} in all` : ""}$`));
+      assert.match(await p.text("#dTally"), /No rep yet/);
+      // three reps, nothing pressed: each ends in a verdict, shown big, and the next starts by itself
+      const seen = [];
+      for (let n = 1; n <= 3; n++) {
+        await waitReps(p, n);
+        await noStuckDrill(p);
+        const v = await p.waitFor(`(() => { const e = document.querySelector("#dVerdict"); return e ? { verdict: e.dataset.verdict, title: e.innerText, size: parseFloat(getComputedStyle(e).fontSize), hud: document.querySelector("#hud").innerText } : null; })()`, { timeout: 5000, what: `the verdict of rep ${n}` });
+        assert.ok(VERDICTS.includes(v.verdict), `rep ${n} has a verdict: ${JSON.stringify(v)}`);
+        assert.ok(v.size >= 40, `the verdict is big (${v.size}px)`);
+        seen.push(v.verdict);
+        if (n < 3) await waitPlayed(p, n + 1);
+      }
+      const pl = (await played(p)).slice(0, 3);
+      assert.equal(new Set(pl.map((r) => `${r.game}:${r.start}`)).size, 3, `three different situations: ${JSON.stringify(pl)}`);
+      for (const r of pl) {
+        const it = K.items.find((x) => x.start === r.start && x.game === r.game);
+        assert.deepEqual([r.di, r.tech, r.getup, r.air], ["recorded", "mix", "mix", it.air], "the defaults: DI as recorded, tech mix, getup mix, the air from the situation");
+      }
+      // each next rep was got ready while the one before it played
+      assert.deepEqual(pl.slice(1).map((r) => r.keep), pl.slice(0, 2).map((r) => r.id));
+      assert.ok((await p.viewer()).loaded >= 3);
+      // the tally: the reps, how many punished, and a row for what they did
+      const tally = await p.text("#dTally"), punished = seen.filter((v) => v === "punished").length;
+      assert.ok(tally.replace(/\s+/g, " ").includes(`${punished} of 3 punished`), tally);
+      assert.ok(tally.includes(`late ${seen.filter((v) => v === "late").length} · missed ${seen.filter((v) => v === "missed").length} · got hit ${seen.filter((v) => v === "got hit").length}`), tally);
+      assert.ok(await p.count("#dTally .trow") >= 1, "a row for what they did");
+      // Esc stops: the session in a line; nothing is left running on the server
+      await stopDrill(p);
+      const n = await repsDone(p);
+      assert.match((await hud(p)).text, new RegExp(`Paused\\s+\\d+ of ${n} punished`));
+      const before = (await played(p)).length;
+      await sleep(2500);
+      assert.equal((await played(p)).length, before, "no rep starts while it is stopped");
+      // Enter goes on; Esc twice leaves to the front page, where the practice is counted
+      await p.key("Enter");
+      await waitPlayed(p, before + 1);
+      await stopDrill(p);
+      await p.key("Escape");
+      await p.waitFor(`document.querySelectorAll(".kind").length > 0`, { timeout: 30000, what: "the Train page" });
+      assert.match(await p.text("#view"), /Practiced: \d+ reps?, \d+% punished/);
+      assert.ok((await srv.api("/api/train")).practice.reps >= 3, "the server kept the reps");
+    }, { before: fresh });
+  });
+
+  it("drill: a change of what they do applies from the next rep; stay on this situation; Same again and Next", T, async (t) => {
+    const K = await drillKind();
+    if (!K) return t.skip(NO_DK);
+    await run(t, K.hash, async (p) => {
+      await p.waitFor(`document.querySelector("#hud")?.classList.contains("lead")`, { timeout: 120000 * slow, what: "the first rep's lead-in" });
+      const chosen = () => p.eval(`Object.fromEntries([...document.querySelectorAll("#dOpts .choice[data-k]")].map((g) => [g.dataset.k, g.querySelector(".on")?.dataset.v]))`);
+      assert.deepEqual(await chosen(), { di: "recorded", tech: "mix", getup: "mix" });
+      // no left / right anywhere: in and away
+      const words = await p.eval(`[...document.querySelectorAll("#dOpts .choice[data-k] button")].map((b) => b.innerText)`);
+      assert.ok(words.includes("In") && words.includes("Away") && words.includes("Roll in") && !words.some((w) => /left|right|surprise/i.test(w)), JSON.stringify(words));
+      // change the options while rep 1 plays: rep 1 goes on as it was, rep 2 has them
+      await p.click(`#dOpts .choice[data-k="di"] [data-v="away"]`);
+      await p.click(`#dOpts .choice[data-k="tech"] [data-v="miss"]`);
+      await p.click(`#dOpts .choice[data-k="getup"] [data-v="attack"]`);
+      assert.deepEqual(await chosen(), { di: "away", tech: "miss", getup: "attack" });
+      await waitReps(p, 1); await waitPlayed(p, 2);
+      let pl = await played(p);
+      assert.deepEqual([pl[0].di, pl[0].tech, pl[0].getup], ["recorded", "mix", "mix"], "the rep under way kept its options");
+      assert.deepEqual([pl[1].di, pl[1].tech, pl[1].getup], ["away", "miss", "attack"], "the next rep has the new ones");
+      assert.notEqual(`${pl[1].game}:${pl[1].start}`, `${pl[0].game}:${pl[0].start}`, "and it is the next situation");
+      // the rep's verdict says what they did: no tech (and the getup attack when it came to it)
+      await waitReps(p, 2);
+      const v2 = await p.waitFor(`document.querySelector("#dVerdict") ? document.querySelector("#hud").innerText : null`, { timeout: 5000 });
+      if (/They: /.test(v2) && /tech/.test(v2)) assert.match(v2, /no tech/);
+      // a tech that always comes out leaves the getup without a say
+      await p.click(`#dOpts .choice[data-k="tech"] [data-v="in place"]`);
+      assert.equal(await p.eval(`document.querySelector('#dOpts .choice[data-k="getup"]').classList.contains("off")`), true);
+      // stay on this situation (T): the same one again and again, with the options as they are now
+      await waitPlayed(p, 3);
+      await p.key("t");
+      assert.equal(await p.eval(`document.querySelector("#dStay").classList.contains("on")`), true);
+      await waitReps(p, 3); await waitPlayed(p, 4); await waitReps(p, 4); await waitPlayed(p, 5);
+      pl = await played(p);
+      assert.deepEqual([pl[3], pl[4]].map((r) => `${r.game}:${r.start}:${r.tech}`), [pl[2], pl[2]].map((r) => `${r.game}:${r.start}:in place`), `the same situation, with the tech picked: ${JSON.stringify(pl.slice(2))}`);
+      const pos = await p.text("#dPos");
+      // Next (N) while a rep plays: on to the next situation at once, and staying there
+      let done = await repsDone(p);
+      await p.key("n");
+      await waitPlayed(p, 6);
+      pl = await played(p);
+      assert.notEqual(`${pl[5].game}:${pl[5].start}`, `${pl[4].game}:${pl[4].start}`);
+      assert.notEqual(await p.text("#dPos"), pos);
+      assert.equal(await repsDone(p), done, "a rep let go of is not counted");
+      // Same again (R) while a rep plays: that situation from the top, at once
+      await p.waitFor(`document.querySelector("#hud")?.classList.contains("lead") || document.querySelector("#hud")?.classList.contains("go")`, { timeout: 60000 * slow, what: "the rep under way" });
+      await p.key("r");
+      await waitPlayed(p, 7);
+      pl = await played(p);
+      assert.equal(`${pl[6].game}:${pl[6].start}`, `${pl[5].game}:${pl[5].start}`);
+      assert.equal(await repsDone(p), done);
+      await waitReps(p, done + 1); await waitPlayed(p, 8);
+      assert.equal((await played(p))[7].start, pl[6].start, "still staying on it");
+      // the button too; staying off: the deck goes on
+      await p.click("#dStay");
+      assert.equal(await p.eval(`document.querySelector("#dStay").classList.contains("on")`), false);
+      await waitReps(p, done + 2); await waitPlayed(p, 9);
+      pl = await played(p);
+      assert.notEqual(`${pl[8].game}:${pl[8].start}`, `${pl[7].game}:${pl[7].start}`);
+      await noStuckDrill(p);
+      // stopped: Same again there starts it again
+      await stopDrill(p);
+      const n = (await played(p)).length;
+      await p.click("#dAgain");
+      await waitPlayed(p, n + 1);
+      await stopDrill(p);
+      // the options are kept for the next visit
+      await p.eval(`location.reload()`);
+      await p.waitFor(`!!document.querySelector("#dOpts .choice")`, { timeout: 60000 });
+      assert.deepEqual(await chosen(), { di: "away", tech: "in place", getup: "attack" });
+      await p.waitFor(`window.__api.some((r) => r.url === "/api/live" && r.json && r.json.id)`, { timeout: 60000 * slow, what: "the first rep after the reload" });
+      assert.equal((await p.posts(/^\/api\/live$/))[0].body.defend.tech, "in place");
+      await stopDrill(p);
+    }, { before: fresh });
+  });
+
+  it("drill: Show me plays the master's tries against the same options, and goes back to the drill", T, async (t) => {
+    const K = await drillKind();
+    if (!K) return t.skip(NO_DK);
+    await run(t, K.hash, async (p) => {
+      await p.waitFor(`document.querySelector("#hud")?.classList.contains("lead")`, { timeout: 120000 * slow, what: "the first rep's lead-in" });
+      await p.click(`#dOpts .choice[data-k="tech"] [data-v="away"]`);
+      const cur = (await played(p))[0], loads = (await p.viewer()).loaded;
+      // M: the rep is let go of, the master's tries are asked for at this situation with the options as they are
+      await p.key("m");
+      await p.waitFor(`!document.querySelector("#dShow").hidden && document.querySelector("#dPanel").hidden`, { what: "the Show me panel" });
+      await p.waitFor(`document.querySelectorAll("#showList .opt").length > 0`, { timeout: 240000 * slow, what: "the master's tries" });
+      const asked = (await p.posts(/^\/api\/branch$/));
+      assert.equal(asked.length, 1);
+      assert.deepEqual(asked[0].body, { game: cur.game, k: 16, horizon: 0, defend: { start: cur.start, di: "recorded", tech: "away", getup: "mix", air: cur.air } });
+      for (let i = 0; i < 30 && (await srv.api(`/api/live/${cur.id}`).then((x) => x.state, () => "gone")) === "live"; i++) await sleep(100);
+      assert.notEqual(await srv.api(`/api/live/${cur.id}`).then((x) => x.state, () => "gone"), "live", "the rep was stopped");
+      // the tries summed up, by what they did and by the master's first move
+      const job = await srv.api(`/api/job/${asked[0].json.id}`);
+      assert.equal(job.options.length, 16);
+      assert.ok(job.options.every((o) => VERDICTS.includes(o.punish?.verdict)), "every try has a verdict");
+      const np = job.options.filter((o) => o.punish.verdict === "punished").length;
+      assert.match(await p.text("#showSum"), new RegExp(`^16 tries: ${np} of 16 punished`));
+      assert.ok((await p.text("#dShow")).includes("Against: DI as in your game · tech away"), await p.text("#dShow"));
+      assert.equal(await p.eval(`[...document.querySelectorAll("#showList .opt .hitline")].reduce((n, e) => n + +e.innerText.match(/^(\\d+) of 16 tries/)[1], 0)`), 16, "every try is in a line");
+      // the first line's best try plays over the game, on repeat, slowed down
+      assert.equal(await p.count("#showList .opt.focus"), 1);
+      assert.match(await p.text("#showList .opt.focus .thistry"), /^(Punished|Late|Missed|Got hit)/);
+      await p.waitFor(`window.__v.loaded > ${loads} && window.__v.running`, { timeout: 60000, what: "the try playing over the game" });
+      const f0 = (await p.viewer()).frame;
+      assert.ok(f0 >= cur.start - 25, `the viewer is at the situation (${f0}, it starts at ${cur.start})`);
+      await p.waitFor(`window.__v.frame < ${f0} || window.__v.frame > ${f0}`, { timeout: 10000, what: "the try to move" });
+      assert.ok((await p.viewer()).frame < cur.start + 600, "and stays around it");
+      assert.equal(await p.text("#showSpeed"), "¼×");
+      // another line: that one plays
+      if (await p.count("#showList .opt") > 1) {
+        await p.click("#showList .opt", { nth: 1 });
+        await p.waitFor(`document.querySelectorAll("#showList .opt")[1].classList.contains("focus")`);
+      }
+      // the keys of the drill do nothing here
+      await p.key("n"); await p.key("r"); await sleep(400);
+      assert.equal((await played(p)).length, 1);
+      // back (Esc): the drill again, at the same situation, with the same options
+      await p.key("Escape");
+      await p.waitFor(`document.querySelector("#dShow").hidden && !document.querySelector("#dPanel").hidden`, { what: "the drill's side back" });
+      await waitPlayed(p, 2);
+      const pl = await played(p);
+      assert.deepEqual([pl[1].game, pl[1].start, pl[1].tech], [cur.game, cur.start, "away"]);
+      await waitReps(p, 1);
+      await noStuckDrill(p);
+      // the button, and back out by the button; leaving while the master is still at it cancels the request
+      await p.click("#dShowMe");
+      await p.waitFor(`window.__api.filter((r) => r.url === "/api/branch" && r.json).length === 2`, { timeout: 30000 });
+      await p.click("#showBack");
+      const second = (await p.posts(/^\/api\/branch$/))[1].json.id;
+      for (let i = 0; i < 80 && !["cancelled", "done"].includes((await srv.api(`/api/job/${second}`)).state); i++) await sleep(100);
+      assert.ok(["cancelled", "done"].includes((await srv.api(`/api/job/${second}`)).state), "the second request was let go of");
+      await waitPlayed(p, (await played(p)).length + 1);
+      await stopDrill(p);
+    }, { before: fresh });
+  });
+
+  it("drill: a situation the server won't start is skipped without a word; the master's target; nothing playable says why", T, async (t) => {
+    const K = await drillKind();
+    if (!K) return t.skip(NO_DK);
+    const [a, b] = K.items, bogus = (n) => ({ ...a, id: `${a.game}:${900000 + n}`, start: 900000 + n });
+    const M = { p: 7, n: 8, hit: 8, dmg: 25.4, hits: 2.1, kills: 0, first: 14, label: "up tilt" };
+    let items = [bogus(1), { ...a, master: M }, bogus(2), { ...b, pack: true, master: null }];
+    await run(t, K.hash, async (p) => {
+      p.allow(/400 \(Bad Request\)/);
+      await p.waitFor(`document.querySelector("#hud")?.classList.contains("lead")`, { timeout: 120000 * slow, what: "the first rep that can be played" });
+      // the first situation was refused: the page went on to the second without a word
+      const posts = await p.posts(/^\/api\/live$/);
+      assert.deepEqual([posts[0].status, posts[0].body.defend.start], [400, 900001]);
+      assert.equal((await played(p))[0].start, a.start);
+      assert.equal(await toastText(p), "");
+      assert.match(await p.text("#dPos"), /^1 of 3/);
+      // the master's target for it, in few words
+      assert.equal(await p.text("#dMaster"), masterLine(M));
+      assert.equal(masterLine(M), "Master: punishes 7 of 8, usually up tilt, 25% on average");
+      // the one after it is refused too (as it is got ready): the deck goes on to the one after that
+      await waitReps(p, 1); await waitPlayed(p, 2);
+      assert.equal((await played(p))[1].start, b.start);
+      assert.equal(await p.exists("#dMaster"), false);
+      assert.match(await p.text("#dPos"), /^2 of 2/);
+      // that one is from a bot game: the line says what the master bot did there, and there is no game of the player's to open
+      assert.ok((await p.text("#dOrig")).includes(originalLine(b.original, true)) && /The master bot/.test(originalLine(b.original, true)), await p.text("#dOrig"));
+      assert.match(await p.text("#dSit"), /from a bot game/);
+      assert.equal(await p.exists("#dGame"), false);
+      assert.equal(await toastText(p), "");
+      await stopDrill(p);
+      // none of them can be played: the drill stops and says the server's sentence
+      items = [bogus(3), bogus(4)];
+      await p.eval(`location.reload()`);
+      await p.waitFor(`document.querySelector("#hud")?.classList.contains("paused")`, { timeout: 60000 * slow, what: "the drill to give up" });
+      assert.match((await hud(p)).text, /Stopped\s+That isn't one of your hits in this game\./);
+      assert.equal((await played(p)).length, 0);
+      // a kind with nothing to it
+      items = [];
+      await p.eval(`location.reload()`);
+      await p.waitText("#view h1", /Nothing to practice here/, { timeout: 30000 });
+    }, { before: async (p) => {
+      await fresh(p);
+      await p.route(/\/api\/train\/deck/, async () => ({ json: { total: items.length, real: 0, items } }));
+    } });
+  });
+
+  it("drill: 'Practice from this hit' in a game opens the drill on that one hit, staying on it; back to the game", T, async (t) => {
+    // a hit of the player's that is a practice situation (so it can be played), in its game's punish list
+    const K = await drillKind();
+    let G = null, c = null, m = null;
+    for (const it of K ? K.items.slice(0, 40) : []) {
+      const convs = (await srv.api(`/api/punishes/${it.game}`).catch(() => ({ conversions: [] }))).conversions;
+      c = convs.find((cv) => cv.by === "me" && !cv.laser_only && cv.moves.some((x) => x.script_start === it.start && x.name !== "laser"));
+      if (c) { G = it.game; m = c.moves.find((x) => x.script_start === it.start); break; }
+    }
+    if (!c) return t.skip("no practice situation here is a hit in its game's punish list");
+    await run(t, `#/game/${G}`, async (p) => {
       await viewerUp(p);
       await punishes(p);
-      await punRow(p, K.conv);
-      await punMove(p, K.move);
-      await punMove(p, K.move, "[data-prac]");
-      await p.waitFor(`!!document.querySelector(".liveGo")`, { timeout: 20000, what: "the practice panel" });
-      // which of left and right is away from the player (their x minus the player's at the hit)
-      if (K.move.dx) assert.ok((await liveText(p)).includes(`${K.move.dx > 0 ? "Right" : "Left"} is away from you.`));
-      assert.deepEqual(await p.eval(`[...document.querySelectorAll('.choice[data-k="di"] [data-v]')].map((b) => b.innerText)`), ["As it happened", "None", "Left", "Right"]);
-      assert.deepEqual(await p.eval(`[...document.querySelectorAll('.choice[data-k="floor"] [data-v]')].map((b) => b.innerText)`), ["Bot decides", "Tech in place", "Tech left", "Tech right", "No tech", "Surprise me"]);
-      // the getup choice is only there with No tech
-      await choose(p, { di: "none", floor: "miss" });
-      assert.deepEqual(await p.eval(`[...document.querySelectorAll('.choice[data-k="getup"] [data-v]')].map((b) => b.innerText)`), ["Bot decides", "Stand", "Roll left", "Roll right", "Getup attack"]);
-      await choose(p, { floor: "bot" });
-      assert.equal(await p.exists('.choice[data-k="getup"]'), false);
-      await choose(p, want);
-      assert.equal(await p.exists("#listSec") && await p.eval(`getComputedStyle(document.querySelector("#listSec")).display`), "none", "the panel has the side to itself");
-      await p.key("Enter");
-      await p.waitText(".liveMsg", /Get ready… \d\.\d s|Your turn!/, { timeout: 60000 * slow });
-      await punResult(p, 1);
-      assert.ok(await noStuckViewer(p));
-      const [r1] = (await p.posts(/^\/api\/live$/)).filter((r) => r.status === 200);
-      assert.deepEqual(r1.body.defend, { start: K.move.script_start, di: "none", tech: opt.floor, getup: opt.getup || null });
-      assert.equal(r1.body.game, K.g.id);
-      const st = await srv.api(`/api/live/${r1.json.id}`);
-      assert.equal(st.state, "done");
-      assert.equal(st.defend.tech_name, opt.floor);
-      let txt = await liveText(p);
-      // the result leads with the first hit, then the damage and the stock, then what they did
-      assert.ok(txt.includes(st.result.first_hit == null ? "You never hit them." : `You hit them ${st.result.first_hit} frame${st.result.first_hit === 1 ? "" : "s"} after you could move.`), txt);
-      assert.ok(txt.includes(`Dealt ${Math.round(st.result.dealt)}%${st.result.took_stock ? ", and took the stock" : ""}.`), txt);
-      assert.ok(txt.includes(`On the floor: ${opt.words}.`), txt);
-      assert.ok(txt.includes("Their DI: none."), txt);
-      assert.ok((await p.viewer()).frame >= st.moment, "the viewer played past the takeover");
-      // Again: the same choices, straight to the rep (no panel to go through)
-      await p.key("r");
-      await punResult(p, 2);
-      const posts = (await p.posts(/^\/api\/live$/)).filter((r) => r.status === 200);
-      assert.equal(posts.length, 2);
-      assert.deepEqual(posts[1].body.defend, r1.body.defend);
-      assert.ok(await noStuckViewer(p));
-      // Watch it plays the attempt from the hit; the attempt downloads
-      await p.click(".liveWatch");
-      await p.waitFor(`window.__v.running`, { timeout: 20000, what: "the attempt playing" });
-      const slp = await p.eval(`(async () => { const a = [...document.querySelectorAll("#opts a.btn")].find((a) => /Save/.test(a.innerText)); const r = await fetch(a.href); return { status: r.status, size: (await r.arrayBuffer()).byteLength }; })()`);
-      assert.equal(slp.status, 200); assert.ok(slp.size > 10000);
-      // Change what they do: the panel again, with the choices as they were; Esc: the game, a second before the punish
-      await p.click(".liveChange");
-      await p.waitFor(`!!document.querySelector(".liveGo")`, { timeout: 20000, what: "the practice panel again" });
-      assert.deepEqual(await chosen(p), want);
+      await punRow(p, c);
+      if (m !== c.moves[c.moves.length - 1]) await punMove(p, m);
+      assert.equal(await p.eval(`+document.querySelector("#punList .punmove.on").dataset.m`), m.script_start);
+      await p.eval(`document.querySelector("#punList .punmove.on [data-prac]").scrollIntoView({ block: "center" })`);
+      await p.click("#punList .punmove.on [data-prac]");
+      // the drill screen, on this hit: no old panel, no deck
+      await p.waitFor(`location.hash === ${JSON.stringify(hitHash(G, m.script_start))} && !!document.querySelector("#dBar")`, { timeout: 60000, what: "the drill screen on the hit" });
+      assert.equal(await p.exists(".live"), false);
+      assert.equal(await p.text(".mainnav a.on"), "Your games");
+      assert.match(await p.text("#crumbs"), /Practice/);
+      assert.deepEqual(await p.eval(`[document.querySelector("#dStay").classList.contains("on"), document.querySelector("#dStay").disabled, document.querySelector("#dNext").disabled]`), [true, true, true]);
+      const sit = await p.text("#dSit");
+      for (const part of [`at ${Math.round(m.victim_pct)}%`, m.name, "In your game"]) assert.ok(sit.includes(part), `${JSON.stringify(part)} in ${JSON.stringify(sit)}`);
+      // reps of that hit, one after another by themselves
+      await waitReps(p, 1); await waitPlayed(p, 2); await waitReps(p, 2);
+      await noStuckDrill(p);
+      const pl = await played(p);
+      assert.deepEqual(pl.slice(0, 2).map((r) => [r.game, r.start, r.di, r.tech, r.getup]), [[G, m.script_start, "recorded", "mix", "mix"], [G, m.script_start, "recorded", "mix", "mix"]]);
+      await p.key("n"); await sleep(300);          // Next has nothing to go to
+      assert.ok((await played(p)).every((r) => r.start === m.script_start));
+      // Esc, Esc: back in the game, at this punish
+      await stopDrill(p);
       await p.key("Escape");
-      await p.waitFor(`!document.querySelector(".live")`);
-      await p.waitFor(`window.__v.frame === ${lead(K.g, K.conv)} && !window.__v.running`, { timeout: 30000, what: "the game back in the viewer, a second before the punish" });
-      assert.equal(await viewerFollows(p), lead(K.g, K.conv));
-      assert.equal(await p.eval(`getComputedStyle(document.querySelector("#listSec")).display`) !== "none", true, "the list is back");
-      await p.key("ArrowRight");
-      assert.equal(await viewerFollows(p), lead(K.g, K.conv) + 1);
-    });
-  });
-
-  it("punish practice: an option that can't happen shows the server's sentence; Surprise me", T, async (t) => {
-    const K = await knockdown();
-    if (!K) return t.skip(NO_KD);
-    const no = await refused(K);
-    await run(t, `#/game/${K.g.id}?punish=${(no || K).move.script_start}`, async (p) => {
-      await p.waitFor(`!!document.querySelector(".liveGo")`, { timeout: 60000, what: "the practice panel" });
+      await p.waitFor(`location.hash === "#/game/${G}?punish=${m.script_start}" && +document.querySelector("#punList .punmove.on")?.dataset.m === ${m.script_start}`, { timeout: 60000, what: "the game, with the hit chosen" });
       await viewerUp(p);
-      const live = async () => (await p.posts(/^\/api\/live$/)).map((r) => ({ tech: r.body.defend.tech, status: r.status, id: r.json?.id, error: r.json?.error, start: r.body.defend.start }));
-      if (no) {
-        // a tech at a hit after which they don't reach the floor: the server's sentence, as it is, and the panel stays
-        await choose(p, { di: "recorded", floor: "in place" });
-        await p.key("Enter");
-        await p.waitFor(`!!document.querySelector(".punNote")`, { timeout: 60000 * slow, what: "the server's sentence" });
-        assert.equal(await p.text(".punNote"), no.error);
-        assert.equal(await p.exists(".liveGo"), true);
-        assert.deepEqual(await chosen(p), { di: "recorded", floor: "in place" });
-        assert.equal(refusals(p), 1);
-        // another choice clears it. Surprise me there: each floor option is refused once, then the bot decides
-        await choose(p, { floor: "surprise" });
-        assert.equal(await p.exists(".punNote"), false);
-        await p.key("Enter");
-        await p.waitFor(`!!document.querySelector(".punHead") || !!document.querySelector(".punNote")`, { timeout: 180000 * slow, what: "the rep's result" });
-        const sent = await live(), ran = sent[sent.length - 1];
-        assert.equal(ran.status, 200);
-        assert.ok(sent.slice(0, -1).every((r) => r.status === 400), JSON.stringify(sent));
-        if (ran.tech === "bot") {
-          assert.deepEqual(sent.slice(1, -1).map((r) => r.tech).sort(), SURPRISE.filter((x) => x !== "in place").sort(), "the options not yet refused were each tried once");
-          assert.ok((await liveText(p)).includes("None of the floor options can happen at this hit, so the bot decided."));
-        } else assert.match(await liveText(p), /The surprise was: /);
-        refusals(p);
-        await p.key("Escape");
-        await p.waitFor(`!document.querySelector(".live")`);
-        await p.hash(`#/game/${K.g.id}?punish=${K.move.script_start}`);
-        await p.waitFor(`!!document.querySelector(".liveGo")`, { timeout: 60000, what: "the practice panel" });
-        await viewerUp(p);
-        assert.equal((await chosen(p)).floor, "surprise", "the choices are kept");
-      }
-      // Surprise me at a knockdown: one of the four floor options, not told before the rep ends
-      const WORDS = { "in place": "tech in place", left: "tech left", right: "tech right", miss: "no tech" };
-      await choose(p, { di: "none", floor: "surprise" });
-      assert.equal(await p.exists('.choice[data-k="getup"]'), false);
-      const before = (await live()).length;
-      await p.key("Enter");
-      await p.waitFor(`!!document.querySelector(".liveMsg")`, { timeout: 120000 * slow, what: "the rep to start" });
-      const playing = await liveText(p);
-      for (const w of Object.values(WORDS)) assert.ok(!playing.toLowerCase().includes(w), `the pick isn't told while the rep runs: ${playing}`);
-      await p.waitFor(`!!document.querySelector(".punHead")`, { timeout: 120000 * slow, what: "the rep's result" });
-      let sent = (await live()).slice(before), ran = sent[sent.length - 1];
-      assert.equal(ran.status, 200);
-      assert.ok(SURPRISE.includes(ran.tech), `a floor option was picked: ${JSON.stringify(sent)}`);
-      assert.equal((await srv.api(`/api/live/${ran.id}`)).defend.tech_name, ran.tech);
-      assert.ok((await liveText(p)).includes(`The surprise was: ${WORDS[ran.tech]}.`), await liveText(p));
-      // Again: a new pick (from the same four), told at the end again
-      const n = (await live()).length;
-      await p.key("r");
-      await p.waitFor(`!!document.querySelector(".punHead") && window.__api.filter((r) => r.url === "/api/live" && r.status === 200).length > ${(await live()).filter((r) => r.status === 200).length}`, { timeout: 180000 * slow, what: "the second rep's result" });
-      sent = (await live()).slice(n); ran = sent[sent.length - 1];
-      assert.ok(SURPRISE.includes(ran.tech));
-      assert.ok((await liveText(p)).includes(`The surprise was: ${WORDS[ran.tech]}.`));
-      // the master against this rep's pick, from the result
-      await p.click(".liveMaster");
-      await p.waitFor(`!!document.querySelector("#punTries") && document.querySelector("#prog").hidden`, { timeout: 180000 * slow, what: "the master's tries" });
-      const [b] = await p.posts(/^\/api\/branch$/);
-      assert.deepEqual(b.body.defend, { start: K.move.script_start, di: "none", tech: ran.tech, getup: null });
-      assert.ok((await p.text("#punTries")).includes(`against: DI none; ${WORDS[ran.tech]}.`));
-      refusals(p);
-    });
+      assert.equal(await p.eval(`+document.querySelector("#punList .pun.open").dataset.s`), c.start_frame);
+      // a link to a hit that isn't one says so
+      await p.hash(hitHash(G, 999999));
+      await p.waitText("#view h1", /Can't practice this hit/, { timeout: 30000 });
+      await p.clickText("#view a.btn", /Back to the game/);
+      await viewerUp(p);
+    }, { before: fresh });
   });
 
-  it("notices: models on the processor (every page); a game the simulator here can't replay", T, (t) => run(t, "", async (p) => {
+  it("notices: models on the processor (every page); a game the simulator here can't replay", T, (t) => run(t, "#/games", async (p) => {
     await p.waitFor(`document.querySelectorAll(".game").length > 0`, { timeout: 30000 });
     assert.equal(await p.eval(`document.querySelector("#notes").hidden`), false);
     assert.equal(await p.text("#notes"), `${NOTE}\n${SIM}`);
@@ -1242,7 +1480,7 @@ describe("Drill page", { skip: missing.length ? `can't run here: ${missing.join(
     await p.waitFor(`!!document.querySelector("#pmsg") || !!document.querySelector(".pats")`, { what: "the report to start" });
     await p.waitFor(`(document.querySelector("#pmsg") && document.querySelector("#pmsg").innerText !== "Starting…") || !!document.querySelector(".pats") || !!document.querySelector(".empty")`, { timeout: 120000 * slow, what: "the report to say what it's doing" });
     const id = (await p.posts(/^\/api\/patterns$/))[0].json.id;
-    await p.hash("#/"); await p.waitFor(`document.querySelectorAll(".game").length > 0`);
+    await p.hash("#/games"); await p.waitFor(`document.querySelectorAll(".game").length > 0`);
     await p.hash("#/patterns");
     await p.waitFor(`window.__api.filter((r) => r.url === "/api/patterns" && r.json).length === 2`);
     assert.equal((await p.posts(/^\/api\/patterns$/))[1].json.id, id, "the same report, not a second one");

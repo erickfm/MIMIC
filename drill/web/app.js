@@ -1,82 +1,13 @@
-import { readIso, keepFiles, keptFiles, forgetFiles } from "/iso.js";
-import { PadReader, KEYS, samePad, canReadAdapter, NO_ADAPTER } from "/pad.js";
-import { viewerSender, liveSpeeds, pickSpeed, tallyStats, seekEcho, punishText, punishRows, punishEnded, punishFree, findPunish, sideNote,
-         DI_CHOICES, FLOOR_CHOICES, GETUP_CHOICES, SURPRISE, punishChoice, defendBody, surpriseOrder, punishOutcome, defendWords, triesLine } from "/logic.js";
+import { readIso, keepFiles, keptFiles } from "/iso.js";
+import { KEYS, canReadAdapter, NO_ADAPTER } from "/pad.js";
+import { viewerSender, liveSpeeds, pickSpeed, tallyStats, seekEcho, punishText, punishRows, punishEnded, punishFree, findPunish,
+         parseTrain, hitHash } from "/logic.js";
+import { $, view, api, cancelJob, cancelJobs, waitJob, esc, fmtTime, fmtTimeTenth, fmtTimeFine, fmtDate, toast, timer, crumbs, env,
+         viewerSrc, GHOST_ALPHA, ME_COL, OPP_COL, feedViewer, PAD, sleep, liveOpen, stopSession, streamAttempt } from "/ui.js";
+import { trainHome, drill } from "/train.js";
 
-const $ = (sel, el = document) => el.querySelector(sel);
-const view = $("#view");
-const api = async (path, body) => {
-  const r = await fetch(path, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {});
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw Object.assign(new Error(j.error || `HTTP ${r.status}`), { status: r.status });
-  return j;
-};
-// The simulator requests this page is waiting on. One the player has moved on from (asked about another
-// moment, left the page) is cancelled on the server so it doesn't hold up the next one.
-const waiting = new Set();
-const cancelJob = (id) => { waiting.delete(id); fetch(`/api/job/${id}/cancel`, { method: "POST", keepalive: true }).catch(() => {}); };
-const cancelJobs = () => { for (const id of [...waiting]) cancelJob(id); };
-window.addEventListener("pagehide", cancelJobs);
-// Wait for a request to finish, calling tick(job) on each poll. Null when it was cancelled.
-async function waitJob(job, tick, ms = 300) {
-  waiting.add(job.id);
-  try {
-    let j = job;
-    while (j.state !== "done" && j.state !== "error" && j.state !== "cancelled") {
-      await new Promise((r) => setTimeout(r, ms));
-      j = await api(`/api/job/${job.id}`);
-      tick?.(j);
-    }
-    if (j.state === "error") throw new Error(j.error);
-    return j.state === "done" ? j : null;
-  } finally { waiting.delete(job.id); }
-}
-const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
-const fmtTime = (f) => { const s = Math.max(0, f) / 60; return `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`; };
-const fmtTimeTenth = (f) => { const t = Math.max(0, f) / 60; return `${Math.floor(t / 60)}:${(t % 60).toFixed(1).padStart(4, "0")}`; };
-const fmtTimeFine = (f) => { const s = Math.max(0, f) / 60; return `${Math.floor(s / 60)}:${(s % 60).toFixed(2).padStart(5, "0")}`; };
-const fmtDate = (iso) => { if (!iso) return ""; const d = new Date(iso); return d.toLocaleDateString(undefined, { month: "short", day: "numeric" }) + " · " + d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }); };
-function toast(msg, ms = 2600) { const t = $("#toast"); t.textContent = msg; t.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => (t.hidden = true), ms); }
-// " · about 40 s left", from how fast the job has gone since it started moving (model loading and
-// queueing don't count); nothing until there's enough to go on
-function timer() {
-  let t1 = null, p1 = 0, pLast = null, txt = "";
-  return (p) => {
-    if (!(p > 0) || p >= 1) return "";
-    if (p === pLast) return txt;    // re-estimate only when progress moves (it comes in steps)
-    pLast = p;
-    const now = performance.now();
-    if (t1 === null) { t1 = now; p1 = p; return (txt = ""); }
-    const el = (now - t1) / 1000, dp = p - p1;
-    if (el < 4 || dp < 0.05) return (txt = "");
-    const r = el * (1 - p) / dp;
-    return (txt = r < 10 ? " · a few seconds left" : r < 90 ? ` · about ${Math.round(r / 5) * 5} s left` : ` · about ${Math.round(r / 60)} min left`);
-  };
-}
 // live play: before the moment the game replays as it was; the countdown says when the player takes over
 const readyMsg = (frames) => `Get ready… ${(frames / 60).toFixed(1)} s`;
-const crumbs = (html) => ($("#crumbs").innerHTML = html);
-
-let gameFiles = null;   // File[] from an ISO picked in this browser (only when the server has none)
-let serverIso = false; // the server reads the game files from Slippi Launcher's ISO
-// the viewer: game files from the server when it has the ISO, else handed over from this browser
-const viewerSrc = (you) => `/viewer/embed.html?mini=1&controllers=off&hudslots=game&you=${you}` + (serverIso ? "&files=/gamefiles/" : "&renderer=svg");
-const GHOST_ALPHA = 0.45;   // ghost opacity in the 3D view (the viewer's default is 0.9)
-const ME_COL = "#4cc9f0", OPP_COL = "#f25f5c";   // the timeline's "your percent" / "opponent's percent" colors
-// A click on the 3D view gives it the keyboard, and the page's keys (Space, the arrows, M, T, Esc, the
-// keyboard as a controller) stop doing anything: the page takes the keyboard back.
-const keysBack = () => setTimeout(() => { const a = document.activeElement; if (a?.id === "player") { a.blur(); window.focus(); } }, 0);
-window.addEventListener("blur", keysBack);
-// (loads go to the viewer through viewerSender, logic.js: one at a time, never the replay already shown)
-function feedViewer(iframe, viewer, url, name, frame) {
-  try { const st = iframe.contentDocument.createElement("style"); st.textContent = "html,body,.bg-white{background:#05070b!important}"; iframe.contentDocument.head.appendChild(st); } catch {}
-  try { iframe.contentWindow.addEventListener("focus", keysBack); } catch {}    // (also when this window wasn't the one with the keyboard before the click)
-  const send = viewer.send;
-  if (!serverIso && gameFiles) send({ type: "gameFiles", files: gameFiles });
-  viewer.boot({ type: "load", url, name, frame });
-  send({ type: "ghostAlpha", alpha: GHOST_ALPHA });
-  if (!serverIso && gameFiles) setTimeout(() => send({ type: "renderer", renderer: "3d" }), 50);
-}
 
 // ── routing ──────────────────────────────────────────────────────────────────────────────
 let routeGen = 0;
@@ -86,26 +17,33 @@ async function route() {
   cleanup?.(); cleanup = null;
   cancelJobs();
   const h = location.hash.slice(1) || "/";
-  if (gameFiles === null) gameFiles = (await keptFiles().catch(() => null)) || false;
+  if (env.gameFiles === null) env.gameFiles = (await keptFiles().catch(() => null)) || false;
   const st = await api("/api/status").catch(() => null);
   if (routeStale(mine)) return;
   // what the player should know on every page: the models are on the processor (slow), the simulator is an older build
   const notes = st ? [st.device_note, st.sim?.note].filter(Boolean) : [];
   $("#notes").hidden = !notes.length; $("#notes").innerHTML = notes.map((n) => `<div>${esc(n)}</div>`).join("");
-  if (!st) { view.innerHTML = `<div class="setup"><h1>Can't reach Drill</h1><p class="lead">The Drill program isn't running. Start it and reload this page.</p></div>`; return; }
-  serverIso = !!st.iso?.ok;
-  if (h.startsWith("/setup") || !(serverIso || gameFiles) || !st.me || !st.replay_dir_exists) return setup(st);
+  if (!st) { crumbs("", ""); view.innerHTML = `<div class="setup"><h1>Can't reach Drill</h1><p class="lead">The Drill program isn't running. Start it and reload this page.</p></div>`; return; }
+  env.serverIso = !!st.iso?.ok;
+  if (h.startsWith("/setup") || !(env.serverIso || env.gameFiles) || !st.me || !st.replay_dir_exists) return setup(st);
+  // what a view is handed: stale() once a newer navigation has started; onLeave(fn) runs when the page leaves it
+  const ctx = { st, stale: () => routeStale(mine), onLeave: (fn) => { cleanup = fn; } };
   try {
     const lm = h.match(/^\/lab\/(\w+)(?:\?f=(-?\d+))?/);
     if (lm) return await lab(lm[1], lm[2] != null ? +lm[2] : null, mine);
     if (h.startsWith("/patterns")) return await patterns(st, mine);
-    // #/game/<id>, ?f=<frame> to open at a frame, ?punish=<script_start> to open one of the player's hits for practice
+    // #/game/<id>, ?f=<frame> to open at a frame, ?punish=<script_start> to open one of the player's hits in the list
     const m = h.match(/^\/game\/(\w+)(?:\?(.*))?$/);
     if (m) { const qs = new URLSearchParams(m[2] || ""), num = (k) => (/^-?\d+$/.test(qs.get(k) || "") ? +qs.get(k) : null); return await game(m[1], st, num("f"), mine, num("punish")); }
-    return await library(st, mine);
+    if (h.startsWith("/games")) return await library(st, mine);
+    // #/train/<kind>?opp=&move=&only=: a drill on a deck of situations; #/train/hit/<game>/<start>: on one hit
+    const tr = parseTrain(h);
+    if (tr) return await drill(ctx, tr);
+    return await trainHome(ctx);       // the front page
   } catch (e) {
     if (routeStale(mine)) return;
-    view.innerHTML = `<div class="setup"><h1>Couldn't open this page</h1><p class="lead">${esc(e.message)}</p><a class="btn" href="#/">Back to your games</a></div>`;
+    crumbs("", "");
+    view.innerHTML = `<div class="setup"><h1>Couldn't open this page</h1><p class="lead">${esc(e.message)}</p><a class="btn" href="#/games">Back to your games</a> <a class="btn" href="#/">Train</a></div>`;
   }
 }
 let cleanup = null;
@@ -113,7 +51,7 @@ window.addEventListener("hashchange", route);
 
 // ── setup ────────────────────────────────────────────────────────────────────────────────
 async function setup(st) {
-  crumbs("<b>Setup</b>");
+  crumbs("<b>Setup</b>", "");
   view.innerHTML = `
   <div class="setup">
     <h1>Set up Drill</h1>
@@ -132,18 +70,18 @@ async function setup(st) {
       <div class="err" id="dirErr"></div>
       <div id="who" style="margin-top:12px"></div>
     </div>
-    <div class="row" style="justify-content:flex-end;margin-top:18px"><button class="btn primary" id="go" disabled>Open my games</button></div>
+    <div class="row" style="justify-content:flex-end;margin-top:18px"><button class="btn primary" id="go" disabled>Done</button></div>
   </div>`;
   const s1 = $("#s1"), s2 = $("#s2");
   const refresh = async () => {
     const s = await api("/api/status");
     if (!s1.isConnected) return;     // left the setup page meanwhile
-    serverIso = !!s.iso?.ok;
-    s1.classList.toggle("ok", serverIso || !!gameFiles);
-    if (serverIso) {
+    env.serverIso = !!s.iso?.ok;
+    s1.classList.toggle("ok", env.serverIso || !!env.gameFiles);
+    if (env.serverIso) {
       $("#isoLead").textContent = `Using the Melee ISO ${s.iso.source === "Slippi Launcher" ? "Slippi Launcher plays" : "set up on this computer"}. Nothing to do here.`;
       $("#drop").hidden = true;
-    } else if (gameFiles) $("#isoMsg").textContent = `Melee files ready (${gameFiles.length} files). Drop another ISO to replace them.`;
+    } else if (env.gameFiles) $("#isoMsg").textContent = `Melee files ready (${env.gameFiles.length} files). Drop another ISO to replace them.`;
     s2.classList.toggle("ok", s.replay_dir_exists && s.games > 0 && !!s.me);
     $("#dirMsg").textContent = !s.replay_dir_exists ? "That folder doesn't exist."
       : s.scanning ? "Looking through your replays…"
@@ -154,7 +92,7 @@ async function setup(st) {
       $("#who").innerHTML = `<div class="row"><span class="dim" style="flex:none">You are</span><select id="me">${s.codes.map(([c, n]) => `<option value="${esc(c)}" ${c === s.me ? "selected" : ""}>${esc(c)} — ${n} games</option>`).join("")}</select></div>`;
       $("#me").onchange = async (e) => { await api("/api/config", { me: e.target.value }); refresh(); };
     }
-    $("#go").disabled = !((serverIso || gameFiles) && s.replay_dir_exists && s.games > 0 && s.me);
+    $("#go").disabled = !((env.serverIso || env.gameFiles) && s.replay_dir_exists && s.games > 0 && s.me);
     if (s.scanning) setTimeout(refresh, 700);
   };
   const takeIso = async (file) => {
@@ -163,7 +101,7 @@ async function setup(st) {
       const list = await readIso(file);
       $("#isoBar").hidden = false; $("#isoMsg").textContent = "Keeping the files the viewer needs…";
       await keepFiles(list, (f) => ($("#isoBar").firstChild.style.width = `${(f * 100).toFixed(0)}%`));
-      gameFiles = await keptFiles();
+      env.gameFiles = await keptFiles();
       $("#isoBar").hidden = true;
       refresh();
     } catch (e) { $("#isoErr").textContent = e.message; $("#isoBar").hidden = true; }
@@ -184,7 +122,7 @@ async function setup(st) {
 
 // ── library ──────────────────────────────────────────────────────────────────────────────
 async function library(st, gen) {
-  crumbs(`<b>Your games</b>`);
+  crumbs("");
   view.innerHTML = `<div class="lib"><div class="empty">Loading your games…</div></div>`;
   let d = await api("/api/games");
   if (routeStale(gen)) return;
@@ -196,11 +134,11 @@ async function library(st, gen) {
     const n0 = games.length, id0 = games[0]?.id;
     for (let i = 0; d.scanning && i < 120; i++) {
       await new Promise((r) => setTimeout(r, 700));
-      if ((location.hash.slice(1) || "/") !== "/") return;
+      if (!location.hash.startsWith("#/games")) return;
       d = await api("/api/status").then((st) => (st.scanning ? d : api("/api/games?scan=0"))).catch(() => d);
     }
     if (d.games.length === n0 && d.games[0]?.id === id0) return;
-    if ((location.hash.slice(1) || "/") !== "/") return;
+    if (!location.hash.startsWith("#/games")) return;
     games = d.games; chars = [...new Set(games.map((g) => g.me?.char_name).filter(Boolean))];
     draw();
   })();
@@ -230,8 +168,8 @@ async function game(id, st, startAt = null, gen, punishAt = null) {
   const g = await api(`/api/game/${id}`);
   if (routeStale(gen)) return;
   const s = g.summary;
-  crumbs(`<a href="#/">Your games</a> › <b>${esc(s.me?.char_name ?? "Game")}${s.opp ? ` vs ${esc(s.opp.char_name)}` : ""}</b> <span class="faint">· ${esc(s.stage)} · ${esc(fmtDate(s.start))}</span>`);
-  if (s.unsupported) { view.innerHTML = `<div class="setup"><h1>Can't review this game</h1><p class="lead">${esc(s.unsupported)}</p><a class="btn" href="#/">Back to your games</a></div>`; return; }
+  crumbs(`<b>${esc(s.me?.char_name ?? "Game")}${s.opp ? ` vs ${esc(s.opp.char_name)}` : ""}</b> <span class="faint">· ${esc(s.stage)} · ${esc(fmtDate(s.start))}</span>`);
+  if (s.unsupported) { view.innerHTML = `<div class="setup"><h1>Can't review this game</h1><p class="lead">${esc(s.unsupported)}</p><a class="btn" href="#/games">Back to your games</a></div>`; return; }
   const youPort = s.me.port + 1;
   view.innerHTML = `
   <div class="gameview">
@@ -420,34 +358,25 @@ async function game(id, st, startAt = null, gen, punishAt = null) {
   // replay is still in the viewer, where a seek to a game frame would wrap around the attempt)
   function leave() { if (live.open() && !live.on()) live.end(false); release(); }
   let asking = 0;      // the newest ask; an older one's answer is dropped
-  // pun: {args, defend}: the master's tries after one of the player's hits, against the opponent's
-  // scripted option (punish practice), not from the frame shown. Its request is made before
-  // anything changes, and a refusal is thrown: the practice panel is still up to show the sentence.
-  async function ask(at, pun = null) {
+  async function ask(at) {
     const f = typeof at === "number" ? at : cur, mine = ++asking;
     const stale = () => !alive || mine !== asking;   // left this page, or asked about another moment since
     cancelJobs();        // the previous moment's ask, tests and earlier decisions: nobody is waiting for them
     send({ type: "pause" });
-    let job = null;
-    if (pun) {
-      job = await api("/api/branch", { game: id, k: 16, horizon: 0, defend: pun.defend });
-      if (stale()) { cancelJob(job.id); return; }
-      if (live.open()) live.end(true);
-    }
     $("#ask").disabled = true; $("#prog").hidden = false; $("#progMsg").textContent = "Starting…";
     $("#prog .bar i").style.width = "0%";
     try {
-      job ||= await api("/api/branch", { game: id, frame: f, k: 16 });
+      const job = await api("/api/branch", { game: id, frame: f, k: 16 });
       if (stale()) { cancelJob(job.id); return; }
       const left = timer();
       const j = await waitJob(job, (j) => {
         if (stale()) return;
-        $("#progMsg").textContent = j.state === "queued" ? "Waiting for the simulator…" : j.state === "loading" ? "Loading the models (first time only)…" : `Trying it ${j.k} ways ${pun ? "against that option" : "from this exact moment"}…${left(j.progress)}`;
+        $("#progMsg").textContent = j.state === "queued" ? "Waiting for the simulator…" : j.state === "loading" ? "Loading the models (first time only)…" : `Trying it ${j.k} ways from this exact moment…${left(j.progress)}`;
         $("#prog .bar i").style.width = `${Math.round((j.progress || 0) * 100)}%`;
       });
       if (stale()) return;
       if (!j) throw new Error("That request was cancelled.");
-      branch = pun ? { ...j, punish: pun.args } : j; back = null; backRow = null;
+      branch = j; back = null; backRow = null;
       groups = makeGroups(j); sel = 0; ex = 0; tests = []; testRow = null; testEx = 0;
       document.querySelector(".side")?.classList.add("has-branch");
       // while Try it yourself has the viewer and the panel, the answer waits: back() lists it
@@ -509,49 +438,11 @@ async function game(id, st, startAt = null, gen, punishAt = null) {
   // play the chosen line from just before the moment, on repeat
   function watch() {
     if (!branch) return;
-    // (the master against a scripted option: from just before the player's hit)
-    const a = Math.max(frame0, (branch.defend ? branch.defend.start : branch.frame) - 20), e = Math.min(last, branch.frame + (branch.horizon || 90));
+    const a = Math.max(frame0, branch.frame - 20), e = Math.min(last, branch.frame + (branch.horizon || 90));
     setGhosts();
     enter(a, e);
   }
-  // the master's tries after one of the player's hits, against the opponent's scripted option
-  function showPunishTries() {
-    const b = branch, k = b.options.length, p = b.punish.punish;
-    const row = (g, n) => {
-      const on = !!loop && sel === n, o = g.tries[ex % g.tries.length], t = triesLine(g.tries);
-      return `<div class="opt ${on ? "focus" : ""}" data-g="${n}">
-        <div class="dot" style="background:${on ? ME_COL : "#3a4150"}"></div>
-        <div><div class="lbl">${esc(g.label)}</div>
-          <div class="res"><span class="share"><i style="width:${Math.round(g.share * 100)}%;background:#8b93a7"></i></span> ${g.tries.length} of ${k} tries${g.other ? `: ${esc(g.tries.map((o) => o.group || o.label).join(", "))}` : ""}</div>
-          <div class="res hitline">${esc(t.text)}</div>
-          ${on ? `<div class="res" style="margin-top:6px">${g.tries.length > 1 ? `<button class="btn tiny" data-step="-1">‹</button> try ${ex % g.tries.length + 1} of ${g.tries.length} <button class="btn tiny" data-step="1">›</button> · ` : ""}this try ${esc(triesLine([o]).text)}: ${esc(o.label)} · <a class="dl" href="${o.url}" download="punish_${b.defend.start}_${o.i}.slp" title="Save this try as a replay file">.slp</a></div>` : ""}
-        </div>
-        <div style="text-align:right"><span class="net ${t.hit ? "pos" : "zero"}">${t.dealt}%</span><div class="faint" style="font-size:11px">dealt</div></div></div>`;
-    };
-    $("#opts").innerHTML = `
-      <div class="summary" id="punTries">What the master tried after your <b>${esc(p.name)}</b> at ${fmtTimeTenth(p.at)}, against: ${esc(defendWords(b.defend))}. ${k} tries: ${esc(triesLine(b.options).text)}. Frames count from when you could move. Best expected result first.</div>
-      <div class="row2" style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn tiny testbtn" id="punPractice" style="margin-top:0" title="Play from this hit yourself, against the same option">Practice it yourself</button>
-        ${loop ? `<button class="btn tiny" id="stopWatch" title="Stop repeating this try and go back to the plain replay">Back to your game <kbd>Esc</kbd></button>` : ""}</div>
-      ${loop ? "" : `<div class="faint" style="font-size:12.5px">Click a line to watch it over your game.</div>`}
-      <div class="ghosttoggles"><span class="faint">Show</span>
-        <button class="btn tiny gt me" data-ghost="me" title="Show or hide the master's ghost">Master ghost</button>
-        <button class="btn tiny gt opp" data-ghost="opp" title="Show or hide the opponent's ghost">Opponent ghost</button>
-        <span class="faint"><kbd>G</kbd> both</span></div>
-      ${groups.map(row).join("")}`;
-    $("#opts").querySelectorAll(".opt[data-g]").forEach((el) => (el.onclick = (e) => {
-      if (e.target.closest("a")) return;
-      const n = +el.dataset.g, st = e.target.closest("[data-step]");
-      if (st) ex = (ex + +st.dataset.step + groups[n].tries.length) % groups[n].tries.length;
-      else if (sel !== n) { sel = n; ex = 0; }
-      watch(); showOptions();
-    }));
-    $("#punPractice").onclick = () => live.start(b.punish);
-    const sw = $("#stopWatch"); if (sw) sw.onclick = () => { send({ type: "pause" }); release(); };
-    $("#opts").querySelectorAll("[data-ghost]").forEach((bt) => (bt.onclick = () => toggleGhost(bt.dataset.ghost)));
-    drawGhostToggles();
-  }
   function showOptions() {
-    if (branch.defend) return showPunishTries();
     const b = branch, you = b.you, k = b.options.length;
     const yv = net(you);
     // the headline: the best move the master tried more than once, if it beats what you did by more than luck
@@ -625,8 +516,7 @@ async function game(id, st, startAt = null, gen, punishAt = null) {
   const live = makeLive({
     id, s, send, iframe, panel: () => $("#opts"), cur: () => cur,
     busy: (b) => { $("#tryIt").disabled = b || simOff; $("#ask").disabled = b || simOff; if (b) release(); },
-    youScore: (a) => (branch?.frame === a.frame && !branch.defend && valued() ? net(branch.you) : null),
-    master: (a, defend) => ask(null, { args: a, defend }),
+    youScore: (a) => (branch?.frame === a.frame && valued() ? net(branch.you) : null),
     watch: (st) => enter(Math.max(frame0, st.moment - 20), Math.min(last, st.end)),
     back: (a) => {
       if (!alive) return;
@@ -762,7 +652,7 @@ async function game(id, st, startAt = null, gen, punishAt = null) {
     } catch (e) { goingBack.delete(at); if (alive) { toast(e.message, 5000); if (here()) drawBack(); } }
   }
 
-  // ── Punishes: the player's conversions, and practice from one of their hits (makeLive, punish) ──
+  // ── Punishes: the player's conversions; practice from one of their hits is the drill screen (train.js) ──
   let tab = localStorage.getItem("gameTab") === "rev" ? "rev" : "pun";
   function showTab(t) {
     tab = t; localStorage.setItem("gameTab", t);
@@ -786,7 +676,7 @@ async function game(id, st, startAt = null, gen, punishAt = null) {
         const on = m.script_start === punMove;
         return `<div class="punmove ${on ? "on" : ""}" data-m="${m.script_start}">
           <div><b>${esc(m.name)}</b> <span class="faint">at ${Math.round(m.victim_pct)}% · +${Math.round(m.damage)}%${m.floor ? ` · then ${esc(m.floor)}${m.floor_dir ? ` ${esc(m.floor_dir)}` : ""}${m.getup ? `, ${esc(m.getup)}${m.getup_dir ? ` ${esc(m.getup_dir)}` : ""}` : ""}` : ""}</span></div>
-          ${on && mine ? `<div class="row2"><button class="btn tiny testbtn" data-prac="1" ${simOff ? "disabled" : ""} title="Play from this hit again, with the opponent taking the DI and the floor option you choose">Practice from this hit</button><button class="btn tiny" data-link="1" title="Copy a link that opens this hit for practice">Copy link</button></div>` : ""}
+          ${on && mine ? `<div class="row2"><button class="btn tiny testbtn" data-prac="1" ${simOff ? "disabled" : ""} title="Play from this hit again, as often as you like, against the DI, tech and getup you choose">Practice from this hit</button><button class="btn tiny" data-link="1" title="Copy a link that opens this hit for practice">Copy link</button></div>` : ""}
           ${m.next_true === false ? `<div class="gap">${mine ? "they" : "you"} could act${m.next_gap > 0 ? ` ${m.next_gap} frame${m.next_gap === 1 ? "" : "s"}` : ""} before the next hit</div>` : ""}</div>`;
       }).join("") || `<div class="faint">No hit landed.</div>`}</div>`;
       return `<div class="pun ${cv.did_kill ? "killed" : "dropped"} ${open ? "open" : ""}" data-s="${cv.start_frame}">
@@ -804,23 +694,21 @@ async function game(id, st, startAt = null, gen, punishAt = null) {
       };
       row.querySelectorAll(".punmove").forEach((mr) => (mr.onclick = (e) => {
         const m = cv.moves.find((x) => x.script_start === +mr.dataset.m);
-        if (e.target.closest("[data-prac]")) return practicePunish(cv, m);
-        if (e.target.closest("[data-link]")) { const url = `${location.origin}${location.pathname}#/game/${id}?punish=${m.script_start}`; navigator.clipboard?.writeText(url).then(() => toast("Link copied"), () => toast(url, 8000)); return; }
+        if (e.target.closest("[data-prac]")) { location.hash = hitHash(id, m.script_start); return; }
+        if (e.target.closest("[data-link]")) { const url = `${location.origin}${location.pathname}${hitHash(id, m.script_start)}`; navigator.clipboard?.writeText(url).then(() => toast("Link copied"), () => toast(url, 8000)); return; }
         punMove = m.script_start;
         leave(); send({ type: "pause" }); seek(Math.max(frame0, m.frame - 30));
         drawPun();
       }));
     });
   }
-  const practicePunish = (cv, m) => live.start({ punish: { start: m.script_start, name: m.name, dx: m.dx, at: m.frame, pct: m.victim_pct }, frame: lead(cv.start_frame), refused: {} });
-  // a link's hit: its row opened, the viewer a second before it, and the practice panel up
+  // a link's hit (and the way back from practicing it): its row opened, the viewer a second before it
   function openPunish(start) {
     const hit = findPunish(pun, start);
     if (!hit) return toast("That hit isn't in this game's punishes.", 5000);
     punShow = hit.conv.by === "me" ? "all" : "opp"; punOpen = hit.conv.start_frame; punMove = start;
     showTab("pun"); seek(lead(hit.conv.start_frame)); drawPun();
     $("#punList .pun.open")?.scrollIntoView({ block: "nearest" });
-    if (hit.conv.by === "me" && !simOff) practicePunish(hit.conv, hit.move);
   }
   api(`/api/punishes/${id}`).then((r) => {
     if (!alive) return;
@@ -898,27 +786,16 @@ async function game(id, st, startAt = null, gen, punishAt = null) {
 }
 
 // ── Try it yourself / Practice: play a moment live against the bot (server: live.py, on the CPU) ──
-// c: {id, s, send, iframe, panel(), cur(), busy(on), youScore(args), watch(status), back(args),
-// master?(args, defend): the master's tries against a punish practice option (closes this panel)}.
+// c: {id, s, send, iframe, panel(), cur(), busy(on), youScore(args), watch(status), back(args)}.
 // args: {frame, ghost?, follow?, label?, master?, masterSe?, practice?, target?} for a moment of the
 // game, or {lab: {at, place, states}}. practice: reps on a loop (each rep resets to the moment by
 // itself), each checked for the master's first move (`target`, as the tries are grouped) and scored.
-// Or {punish: {start, name, dx, at, pct}, frame, refused: {}}: one of the player's hits again (start:
-// its script_start), with the opponent taking the DI and floor option chosen in the panel.
-const PAD = new PadReader();   // one for the page: a connected GameCube adapter stays connected across views
+// (Punish practice, one of the player's hits again and again, is the drill screen: train.js.)
 const REP_LEAD = 20;     // frames of the real game before the moment on practice reps after the first (the first: 60)
 const REP_PAUSE = 2000;  // ms a rep's result stays up before the next rep starts
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-// The attempts this page has on the server that haven't ended. One left there (ready to start, or being
-// played) keeps the server's other work waiting, so they're stopped when the page is closed or reloaded.
-const liveOpen = new Set();
-window.addEventListener("pagehide", () => { for (const id of liveOpen) fetch(`/api/live/${id}/stop`, { method: "POST", keepalive: true }).catch(() => {}); });
 const sgn0 = (v) => { const x = Math.round(v); return x > 0 ? `+${x}` : `${x === 0 ? 0 : x}`; };
-// punish practice: what the opponent does, as last chosen (kept between visits)
-const PUNISH = punishChoice((() => { try { return JSON.parse(localStorage.getItem("punishChoice")); } catch { return null; } })());
-let liveMax = null;      // the last attempt's top speed (the server measures it as an attempt gets ready)
 function makeLive(c) {
-  let on = false, sess = null, src = null, onLoaded = null, again = null, args = null, speed = 1, want = 1, playing = null;   // want: the speed the player picked; speed: what this attempt runs at
+  let on = false, sess = null, att = null, onLoaded = null, again = null, args = null, speed = 1, want = 1, playing = null;   // want: the speed the player picked; speed: what this attempt runs at
   let reps = null, paused = false, skip = false, you = null;   // practice: the reps so far, the between-reps pause
   let onFailed = null;     // the viewer couldn't load what onLoaded waits for
   const pad = PAD;
@@ -941,8 +818,7 @@ function makeLive(c) {
     if (b) b.onclick = async () => { try { await pad.connectAdapter(); toast("GameCube adapter connected"); b.remove(); } catch (e) { if (e?.name !== "NotFoundError") toast(e.message || String(e), 6000); } };
   };
   const ghosts = () => (args.ghost ? [{ url: `${args.ghost}?only=${c.s.me.port}`, label: "@", color: ME_COL }] : []);
-  const title = () => (args.punish ? `Practice: ${esc(args.punish.name)} at ${fmtTimeTenth(args.punish.at)}` : args.practice ? `Practice: ${esc(args.target)}` : "Try it yourself");
-  const stopSession = (id) => { liveOpen.delete(id); return fetch(`/api/live/${id}/stop`, { method: "POST" }).catch(() => {}); };
+  const title = () => (args.practice ? `Practice: ${esc(args.target)}` : "Try it yourself");
   const speedButtons = (j) => {
     const speeds = liveSpeeds(j.max_speed ?? 1, args.practice);
     speed = pickSpeed(speeds, want);
@@ -962,16 +838,15 @@ function makeLive(c) {
   };
 
   // a session at this moment, ready to start (null: ended meanwhile)
-  async function prepare(lead, stale, body = null) {
+  async function prepare(lead, stale) {
     const a = args;
-    let j = await api("/api/live", body || (a.lab ? { game: c.id, lab: a.lab } : { game: c.id, frame: a.frame, lead, follow: a.follow }));
+    let j = await api("/api/live", a.lab ? { game: c.id, lab: a.lab } : { game: c.id, frame: a.frame, lead, follow: a.follow });
     liveOpen.add(j.id);
     while (j.state === "preparing" && !stale()) { await sleep(150); j = await api(`/api/live/${j.id}`); }
     if (stale()) { stopSession(j.id); return null; }    // ended meanwhile: end() didn't know this session
     if (j.state !== "ready") liveOpen.delete(j.id);
     if (j.state === "error") throw new Error(j.error);
     if (j.state !== "ready") throw new Error("That attempt was stopped (another one was started). Start it again.");
-    liveMax = j.max_speed ?? liveMax;
     return j;
   }
   // Start: the button, Enter (even a quick tap), or Start on the controller
@@ -985,15 +860,14 @@ function makeLive(c) {
   });
 
   let gen = 0;     // bumped by end()/stop(): a start() still waiting on the server sees it and stops
-  async function start(a, go = false) {
+  async function start(a) {
     if (on) return;
     const mine = ++gen, stale = () => mine !== gen;
     args = a; again = null; reps = a.practice ? [] : null; paused = false;
-    you = a.lab || a.punish ? null : c.youScore(a);
+    you = a.lab ? null : c.youScore(a);
     c.send({ type: "pause" });
     on = true; pad.start(); pad.resumeAdapter(); c.busy(true);
     window.addEventListener("keydown", onKey, true);
-    if (a.punish) return punish(a, stale, go);
     panel(`<h3>${title()}</h3><div class="dim">Getting the moment ready…</div>${controllerLine()}
       <div class="row2"><button class="btn liveCancel">Cancel <kbd>Esc</kbd></button></div>`);
     q(".liveCancel").onclick = () => end(true);
@@ -1021,102 +895,6 @@ function makeLive(c) {
     } catch (e) { if (stale()) return; toast(e.message || String(e), 6000); end(true); }
   }
 
-  // ── punish practice ──
-  // the choices (what the opponent does), then Start; `go`: straight to a rep with the choices as they are (Again)
-  async function punish(a, stale, go) {
-    let note = "";
-    try {
-      for (;;) {
-        if (!go) {
-          await waitStart(stale, (done) => {
-            const p = a.punish, away = ["left", "right"].find((v) => sideNote(v, p.dx) === "away from you");
-            const group = (k, list) => `<div class="choice" data-k="${k}">${list.map(([v, n]) => `<button class="btn tiny ${PUNISH[k] === v ? "on" : ""}" data-v="${v}">${n}</button>`).join("")}</div>`;
-            const draw = () => {
-              panel(`<h3>${title()}</h3>
-                <div class="lead2">Your <b>${esc(p.name)}</b> on them at ${Math.round(p.pct)}%, again. The hit plays as it happened, then it's your turn. Choose what they do.${away ? ` <span class="punSide">${away === "right" ? "Right" : "Left"} is away from you.</span>` : ""}</div>
-                ${note ? `<div class="warnline punNote" style="margin:0">${esc(note)}</div>` : ""}
-                <div class="chlabel">Their DI</div>${group("di", DI_CHOICES)}
-                <div class="chlabel">On the floor</div>${group("floor", FLOOR_CHOICES)}
-                ${PUNISH.floor === "miss" ? `<div class="chlabel">Then they get up</div>${group("getup", GETUP_CHOICES)}` : ""}
-                ${PUNISH.floor === "surprise" ? `<div class="faint">One of the four floor options, picked at random each rep. You're told which when the rep ends.</div>` : ""}
-                ${controllerLine()}
-                ${liveMax != null ? speedButtons({ max_speed: liveMax }) : ""}
-                <button class="btn primary big liveGo">Start <kbd style="color:#06222c;border-color:#0a5b73">Enter</kbd></button>
-                <div class="row2"><button class="btn liveMaster" ${PUNISH.floor === "surprise" ? `disabled title="Choose one floor option to see the master against it"` : `title="The master plays from this hit 16 times against the option chosen above"`}>See what the master does</button>
-                <button class="btn liveCancel">Cancel <kbd>Esc</kbd></button></div>`);
-              wireController(); wireSpeeds();
-              q(".liveCancel").onclick = () => end(true);
-              q(".liveGo").onclick = done;
-              q(".liveMaster").onclick = async (e) => {
-                e.currentTarget.disabled = true;
-                // (a refusal comes back here, with this panel still up; otherwise the tries take the panel)
-                try { await c.master(a, defendBody(p.start, PUNISH)); }
-                catch (err) { if (stale() || !on) return; if (err.status === 400) { note = err.message; draw(); } else { toast(err.message || String(err), 6000); draw(); } }
-              };
-              c.panel().querySelectorAll(".choice [data-v]").forEach((b) => (b.onclick = () => {
-                PUNISH[b.parentElement.dataset.k] = b.dataset.v; note = "";
-                localStorage.setItem("punishChoice", JSON.stringify(PUNISH));
-                draw();
-              }));
-            };
-            draw();
-          });
-          if (!on || stale()) return;
-        }
-        go = false; note = "";
-        panel(`<h3>${title()}</h3><div class="dim">Getting the hit ready…</div>${controllerLine()}
-          <div class="row2"><button class="btn liveCancel">Cancel <kbd>Esc</kbd></button></div>`);
-        q(".liveCancel").onclick = () => end(true);
-        wireController();
-        // what this rep's opponent does. Surprise me: a floor option at random; one the server says
-        // can't happen at this hit is not tried again, and with none left the bot decides
-        const ch = { ...PUNISH }, bad = (a.refused[ch.di] ||= []);
-        const ask = (pick) => prepare(60, stale, { game: c.id, frame: a.frame, defend: defendBody(a.punish.start, ch, pick) });
-        let j = null, pick = null;
-        try {
-          if (ch.floor !== "surprise") j = await ask(null);
-          else for (pick of [...surpriseOrder(bad), null]) {
-            try { j = await ask(pick); break; } catch (e) { if (e.status !== 400 || pick == null || stale()) throw e; bad.push(pick); }
-          }
-        } catch (e) {
-          if (stale()) return;
-          if (e.status !== 400) throw e;
-          if (SURPRISE.includes(ch.floor) && !bad.includes(ch.floor)) bad.push(ch.floor);
-          note = e.message;       // the server's sentence: this can't happen at this hit. Back to the choices.
-          continue;
-        }
-        if (!j || stale()) return;
-        a.choice = ch; a.pick = pick;
-        const st = await play(j);
-        if (st && !stale()) punishResult(st);
-        return;
-      }
-    } catch (e) { if (stale()) return; toast(e.message || String(e), 6000); end(true); }
-  }
-  function punishResult(st) {
-    letGo();
-    const a = args, o = punishOutcome(st.result, st.defend, a.choice, a.pick);
-    panel(`<h3>${title()}</h3>
-      <div class="repnow ${o.hit ? "hit" : ""} punHead">${esc(o.head)}</div>
-      <div class="punDealt">${esc(o.dealt)}</div>
-      <div class="faint punThey">${o.they.map(esc).join(" ")}</div>
-      ${speedButtons(st)}
-      <div class="row2"><button class="btn primary liveAgain">Again <kbd style="color:#06222c;border-color:#0a5b73">R</kbd></button>
-      <button class="btn liveChange">Change what they do</button>
-      <button class="btn liveMaster" title="The master plays from this hit 16 times against what they did this rep">See what the master does</button>
-      <button class="btn liveWatch">Watch it</button>
-      <a class="btn" href="/api/live/${st.id}/attempt.slp" download="punish_${a.punish.start}.slp">Save .slp</a>
-      <button class="btn liveDone">Done <kbd>Esc</kbd></button></div>`);
-    wireSpeeds();
-    again = () => { again = null; start(a, true); };
-    q(".liveAgain").onclick = again;
-    q(".liveChange").onclick = () => { again = null; start(a); };
-    // (against this rep's option: Surprise me's pick, now that it's been told)
-    q(".liveMaster").onclick = (e) => { e.currentTarget.disabled = true; c.master(a, defendBody(a.punish.start, a.choice, a.pick)).catch((err) => { toast(err.message || String(err), 6000); if (q(".liveMaster")) q(".liveMaster").disabled = false; }); };
-    q(".liveWatch").onclick = () => watchAttempt({ ...st, moment: Math.min(st.moment, a.punish.start) });
-    q(".liveDone").onclick = () => end(false);
-  }
-
   // one attempt, from its lead-in to its end; resolves with its final status (null: stopped)
   function play(j) {
     return new Promise((resolve, reject) => {
@@ -1127,47 +905,13 @@ function makeLive(c) {
         <div class="bigmsg liveMsg">${j.start < j.moment ? readyMsg(j.moment - j.start) : "Your turn!"}</div><div class="bar thin"><i class="liveBar"></i></div>${controllerLine()}
         <div class="row2"><button class="btn liveStop">${reps ? "Stop practicing" : "Stop"} <kbd>Esc</kbd></button></div>`);
       q(".liveStop").onclick = () => stop();
-      const finish = () => { src?.close(); src = null; playing = null; liveOpen.delete(j.id); c.iframe.style.pointerEvents = ""; };
+      const finish = () => { att?.close(); att = null; playing = null; liveOpen.delete(j.id); c.iframe.style.pointerEvents = ""; };
       onFailed = (why) => { finish(); reject(new Error(`The game view couldn't load the attempt: ${why}`)); };
-      // the replay up to the start, then the frames as they're played
-      onLoaded = async () => {
+      // the replay up to the start, then the frames as they're played (ui.js streamAttempt)
+      onLoaded = () => {
         if (sess !== j || !on) return resolve(null);
-        c.send({ type: "live", sizes: j.sizes });
-        c.send({ type: "range", start: null });
-        c.send({ type: "speed", fps: 60 });
-        c.send({ type: "ghosts", ghosts: ghosts() });
-        c.iframe.blur(); c.iframe.style.pointerEvents = "none"; window.focus();
-        src = new EventSource(`/api/live/${j.id}/stream`);
-        src.addEventListener("f", (e) => {
-          const bin = atob(e.data), u = new Uint8Array(bin.length);
-          for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
-          c.iframe.contentWindow?.postMessage({ type: "append", bytes: u.buffer }, "*", [u.buffer]);
-        });
-        src.addEventListener("s", (e) => {
-          const st = JSON.parse(e.data);
-          if (st.state === "done") { finish(); resolve(st); }
-          else if (st.state === "error") { finish(); reject(new Error(st.error || "Something went wrong")); }
-          else if (st.state === "stopped") { finish(); resolve(null); }
-        });
-        try { await api(`/api/live/${j.id}/go`, { speed }); } catch (e) { finish(); return reject(e); }
-        // the controller, sent whenever it changes (and every 100 ms anyway); a button pressed while a
-        // send is under way goes with the next send, so a quick tap still counts
-        let last = null, lastT = 0, inflight = false, held = new Set();
-        const loop = () => {
-          if (!on || playing !== j) return;
-          const p = pad.read(), t = performance.now();
-          p.buttons.forEach((b) => held.add(b));
-          showController();
-          if (!inflight && (!samePad(p, last) || held.size > p.buttons.length || t - lastT > 100)) {
-            const out = { ...p, buttons: [...new Set([...p.buttons, ...held])] };
-            held = new Set();
-            inflight = true; last = out; lastT = t;
-            fetch(`/api/live/${j.id}/pad`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(out) })
-              .catch(() => {}).finally(() => { inflight = false; });
-          }
-          requestAnimationFrame(loop);
-        };
-        requestAnimationFrame(loop);
+        att = streamAttempt({ j, send: c.send, iframe: c.iframe, speed, ghosts: ghosts(), alive: () => on && playing === j, tick: showController });
+        att.done.then((st) => { finish(); resolve(st); }, (e) => { finish(); reject(e); });
       };
       c.send({ type: "load", url: `/api/live/${j.id}/prefix.slp`, name: "attempt.slp", frame: j.start - 1 });
       // the game view normally answers within a second or two; say so if it doesn't
@@ -1256,7 +1000,7 @@ function makeLive(c) {
     if (!reps || !reps.length) return end(true);
     gen++;
     if (playing) stopSession(playing.id);
-    src?.close(); src = null; playing = null; onLoaded = onFailed = null;
+    att?.close(); att = null; playing = null; onLoaded = onFailed = null;
     letGo();
     const a = args, lastRep = reps[reps.length - 1];
     panel(`<h3>${title()}</h3>
@@ -1312,7 +1056,7 @@ function makeLive(c) {
   function end(stopServer) {
     gen++;
     if (stopServer && sess && on) stopSession(sess.id);
-    src?.close(); src = null;
+    att?.close(); att = null;
     const was = args;
     letGo();
     again = null; onLoaded = onFailed = null; sess = null; playing = null; reps = null;
@@ -1342,7 +1086,7 @@ function makeLive(c) {
 
 // ── patterns ─────────────────────────────────────────────────────────────────────────────
 async function patterns(st, gen) {
-  crumbs(`<a href="#/">Your games</a> › <b>Your patterns</b>`);
+  crumbs(`<b>Your patterns</b>`);
   const d = await api("/api/games?scan=0");
   if (routeStale(gen)) return;
   const chars = [...new Set(d.games.filter((g) => !g.unsupported && g.reviewable).map((g) => g.me?.char_name).filter(Boolean))];
@@ -1402,11 +1146,11 @@ async function lab(id, f0, gen) {
   const g = await api(`/api/game/${id}`);
   if (routeStale(gen)) return;
   const s = g.summary;
-  if (s.unsupported || s.sim_note) { view.innerHTML = `<div class="setup"><h1>Can't use this game in the Lab</h1><p class="lead">${esc(s.unsupported || s.sim_note)}</p><a class="btn" href="#/">Back to your games</a></div>`; return; }
+  if (s.unsupported || s.sim_note) { view.innerHTML = `<div class="setup"><h1>Can't use this game in the Lab</h1><p class="lead">${esc(s.unsupported || s.sim_note)}</p><a class="btn" href="#/games">Back to your games</a></div>`; return; }
   const st = await api(`/api/game/${id}/state?f=${f0 ?? g.points[0]?.frame ?? 600}`);
   if (routeStale(gen)) return;
   const at = st.frame;
-  crumbs(`<a href="#/">Your games</a> › <a href="#/game/${id}">${esc(s.me.char_name)} vs ${esc(s.opp.char_name)}</a> › <b>Lab</b> <span class="faint">· ${esc(st.stage)} · from ${fmtTime(at)}</span>`);
+  crumbs(`<a href="#/game/${id}">${esc(s.me.char_name)} vs ${esc(s.opp.char_name)}</a> › <b>Lab</b> <span class="faint">· ${esc(st.stage)} · from ${fmtTime(at)}</span>`);
   const geo = STAGE_GEO[st.stage] || STAGE_GEO["Final Destination"];
   const floors = [[geo.top[0], geo.top[1], 0], ...geo.plats];
   const floorAt = (x, y, below = 3, above = 6) => floors.find(([a, b, fy]) => x >= a && x <= b && y >= fy - below && y <= fy + above);

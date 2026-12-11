@@ -447,9 +447,10 @@ def annotate(game, a, v, conv):
     return conv
 
 
-def game_conversions(path, code=None, port=None):
+def game_conversions(path, code=None, port=None, extra=None):
     """Everything for one game: {meta..., conversions: [...]} or {skip: reason}. The player ("me")
-    is named by connect code or by port (0-3)."""
+    is named by connect code or by port (0-3). extra(game, me): called with the loaded frames
+    (load()) and the player's index, for a caller that reads more from them (practice.py)."""
     try:
         game = load(path)
     except Exception as e:                                   # a corrupt or unreadable file
@@ -474,6 +475,8 @@ def game_conversions(path, code=None, port=None):
     by = {a: slippi_conversions(game, a, 1 - a) for a in (0, 1)}
     opening_types(game, by)
     frames = game["frames"]
+    if extra is not None:
+        extra(game, me)
     out = []
     for a in (0, 1):
         for c in by[a]:
