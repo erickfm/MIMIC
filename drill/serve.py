@@ -365,6 +365,9 @@ class Library:
         return c.most_common(12)
 
 
+MIN_FRAMES = 600   # 10 s: a game that ended before anything happened (a quit at the start)
+
+
 def support(game, me_code):
     """Why a game can't be analysed, or None."""
     pl = game["players"]
@@ -373,6 +376,8 @@ def support(game, me_code):
     mine = [p for p in pl if p.get("code") == me_code]
     if not mine:
         return "You aren't in this game."
+    if (game.get("frames") or 0) < MIN_FRAMES:
+        return "This game is too short to review."
     ver = tuple(int(x) for x in game["version"].split("."))
     if ver < (3, 18, 0):
         return "Recorded with an older Slippi version that the simulator can't reproduce exactly."
@@ -384,7 +389,9 @@ def support(game, me_code):
     return None
 
 
-def summary(game, me_code):
+def summary(game, me_code, sim=False):
+    """sim: also say whether the simulator here can replay the game (reads the whole file: for the
+    game's own page, not the library list)."""
     pl = game["players"]
     me = next((p for p in pl if p.get("code") == me_code), None)
     opp = next((p for p in pl if p is not me), None) if me else None
@@ -397,7 +404,12 @@ def summary(game, me_code):
                 me=me, opp=opp, result=res, players=pl, unsupported=support(game, me_code),
                 reviewable=bool(me and value_path(me["char"])),
                 opp_own_model=bool(opp and own_model(opp)),
-                file=os.path.basename(game["path"]))
+                file=os.path.basename(game["path"]), **(dict(sim_note=sim_note(game["path"])) if sim else {}))
+
+
+def sim_note(path=None):
+    from seeds import sim_note as note
+    return note(path)
 
 
 # ── game analysis ────────────────────────────────────────────────────────────────────────────
@@ -591,6 +603,9 @@ class Jobs:
         return self.values[char]
 
     def loop(self):
+        if str(self.device) == "cpu":
+            import torch
+            torch.set_num_threads(8)       # models on the processor: not every core (they'd starve live play)
         while True:
             self.run_job(*self.q.get()[2:])
 
@@ -729,7 +744,7 @@ class Jobs:
         step = max(1, len(frames) // 1500)
         # the comparisons are listed before the job says "done": the page stops polling at "done"
         cmp = {}
-        for p in (pts if compare else []):
+        for p in (pts if compare and not sim_note(game["path"]) else []):
             if p["tag"]:
                 b = self.submit("branch", game, an, frame=p["frame"], k=16, horizon=-1, review=job["id"])
                 cmp[str(p["frame"])] = dict(job=b["id"], state="queued")
@@ -750,13 +765,14 @@ class Jobs:
         pol = {me["port"]: policy_dir(me["char"]), opp["port"]: opp_policy(opp)}
         V = self.value(me["char"])
         pt = point_at(an["points"], frame)
-        s_ = stretch_of(pt["wait"] if pt else 40)
+        s_ = 60 if job.get("defend") else stretch_of(pt["wait"] if pt else 40)
         if horizon <= 0:         # auto: the decision (its stretch) and 2 s after it to watch;
             horizon = s_ + (WATCH if horizon == 0 else 1)   # -1: only what the score needs (review)
             job["horizon"] = horizon
         r = self.brancher.run(game["path"], frame, k, horizon, pol, out_dir=out_dir,
                               progress=self.progress(job),
-                              value_at=(me["port"], [s_]) if V else None)
+                              value_at=(me["port"], [s_]) if V else None,
+                              defend=(opp["port"], job["defend"]) if job.get("defend") else None)
         q = score(V(r["value_feats"][s_])) if V and s_ in r["value_feats"] else None
         options = []
         mp, op = me["port"], opp["port"]
@@ -769,6 +785,8 @@ class Jobs:
                      opp_label=reaction(opp["char"], [f[op][3] for f in fr], [f[op][0] for f in fr], [f[mp][0] for f in fr]),
                      dealt=oc[op]["damage_taken"], taken=oc[mp]["damage_taken"],
                      stocks_taken=oc[op]["stocks_lost"], stocks_lost=oc[mp]["stocks_lost"])
+            # (punish practice reads this) the frame, counted from the moment, the opponent was first hit on
+            o["first_hit"] = next((n + 1 for n, (a_, b_) in enumerate(zip(fr, fr[1:])) if b_[op][5] > a_[op][5]), None)
             if q is not None and len(fr) > s_:
                 seg = fr[:s_ + 1]
                 d = lambda pp: float(np.clip(np.diff([f[pp][5] for f in seg]), 0, None).sum())
@@ -1165,8 +1183,13 @@ class App:
         self.iso, self.iso_from, self.iso_path = find_iso(self.cfg)
         self.live, self.cpu, self.cpu_values = {}, None, {}   # live play: sessions, CPU models
         self.attempts = {}                                    # finished attempts' .slp, by session id
-        self.jobs.live_active = lambda: any(s.state in ("preparing", "ready", "live") for s in list(self.live.values()))
+        # (a prepared attempt nobody starts stops holding the jobs after two minutes: a closed or
+        # crashed tab can leave one behind)
+        self.jobs.live_active = lambda: any(
+            s.state in ("preparing", "live") or (s.state == "ready" and time.time() - getattr(s, "ready_at", 0) < 120)
+            for s in list(self.live.values()))
         self.scripted_player = False                          # --scripted-player (tests)
+        self.device_note = None                               # why the models are on the processor, if they are
         self.jobs.iso_path = self.iso_path if self.iso else None
         self.lib.rescan(self.cfg["replay_dir"])
         threading.Thread(target=sync_coach_values, daemon=True).start()
@@ -1185,12 +1208,16 @@ class App:
             self.cpu_values[char] = load_value(char, "cpu")
         return self.cpu_values[char]
 
-    def start_live(self, g, an, frame, speed=1.0, lab=None, lead=60, script=None):
+    def start_live(self, g, an, frame, speed=1.0, lab=None, lead=60, script=None, defend=None):
         """lead: frames of the real game before the moment (practice reps after the first use less).
-        script: {port: slp} that side presses these recorded inputs (tests, --scripted-player)."""
+        script: {port: slp} that side presses these recorded inputs (tests, --scripted-player).
+        defend: punish practice, the opponent's scripted DI and floor option (punish.spec)."""
         from live import LiveSession
         for old in list(self.live.values()):          # one at a time
             old.stop()
+            th = getattr(old, "thread", None)          # (both use the same CPU models' frame windows)
+            if th is not None:
+                th.join(timeout=10)
             if (old.result or {}).get("slp"):          # a finished attempt stays downloadable
                 self.attempts[old.id] = old.result["slp"]
         while len(self.attempts) > 50:
@@ -1201,9 +1228,9 @@ class App:
         bot, kind = live_policy(opp["char"])
         sid = uuid.uuid4().hex[:12]
         sess = LiveSession(self.cpu_models(), g["path"], (me["port"], me["char"]), (opp["port"], opp["char"]),
-                           frame, stretch_of(pt["wait"] if pt and not lab else 40), bot, policy_dir(me["char"]),
+                           frame, 60 if defend else stretch_of(pt["wait"] if pt and not lab else 40), bot, policy_dir(me["char"]),
                            self.cpu_value(me["char"]), iso=self.iso_path if self.iso else None, lead=lead, after=WATCH,
-                           out_dir=HOME / "live" / sid, script=script,
+                           out_dir=HOME / "live" / sid, script=script, defend=defend,
                            place=(int(lab["at"]), {int(q): tuple(map(float, x)) for q, x in lab["place"].items()},
                                   lab.get("states") or {}) if lab else None)
         sess.id, sess.bot_kind, sess.game = sid, kind, g["id"]
@@ -1217,7 +1244,8 @@ class App:
                 sess.run()
             except Exception:
                 traceback.print_exc()
-        threading.Thread(target=work, daemon=True).start()
+        sess.thread = threading.Thread(target=work, daemon=True)
+        sess.thread.start()
         return sess
 
     def me(self):
@@ -1345,6 +1373,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             self.route_post()
+        except (KeyError, ValueError, TypeError) as e:    # a field missing from the request, or not a number
+            traceback.print_exc()
+            self.send_json(dict(error=f"Bad request ({type(e).__name__}: {str(e)[:200]})."), 400)
         except Exception as e:
             traceback.print_exc()
             self.send_json(dict(error=str(e)[:300]), 500)
@@ -1358,6 +1389,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(dict(replay_dir=a.cfg["replay_dir"], replay_dir_exists=Path(a.cfg["replay_dir"]).is_dir(),
                                        me=a.me(), codes=a.lib.codes(), games=len(a.lib.games), scanning=a.lib.scanning,
                                        gpu=torch.cuda.is_available() and a.jobs.device != "cpu",
+                                       device=a.jobs.device, device_note=a.device_note,
+                                       sim=dict(ok=sim_note() is None, note=sim_note() or old_sim_note()),
                                        iso=dict(ok=a.iso is not None, source=a.iso_from, path=a.iso_path)))
         if p == "/api/models":
             # what's on this machine and what's downloading (a policy downloads the first time it's needed)
@@ -1400,11 +1433,22 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(dict(error="That game isn't in your replay folder (it may have been moved or deleted)."), 404)
             if m.group(2):
                 return self.send_file(g["path"], "application/octet-stream")
-            s = summary(g, a.me())
+            s = summary(g, a.me(), sim=True)
             if s["unsupported"]:
                 return self.send_json(dict(summary=s))
             an = analyse(g, a.me())
             return self.send_json(dict(summary=s, **{k: v for k, v in an.items() if not k.startswith("_")}))
+        m = re.fullmatch(r"/api/punishes/(\w+)", p)
+        if m:
+            g = a.lib.by_id.get(m.group(1))
+            if not g:
+                return self.send_json(dict(error="That game isn't in your replay folder (it may have been moved or deleted)."), 404)
+            why = support(g, a.me())
+            if why:
+                return self.send_json(dict(error=why), 400)
+            import punish
+            r = punish.punishes(g, analyse(g, a.me())["me"]["port"])
+            return self.send_json(r, 400 if "error" in r else 200)
         m = re.fullmatch(r"/api/game/(\w+)/state", p)
         if m:
             g = a.lib.by_id.get(m.group(1))
@@ -1490,20 +1534,32 @@ class Handler(BaseHTTPRequestHandler):
             g = a.lib.by_id.get(b.get("game"))
             if not g:
                 return self.send_json(dict(error="That game isn't in your replay folder (it may have been moved or deleted)."), 404)
-            why = support(g, a.me())
+            why = support(g, a.me()) or sim_note(g["path"])
             if why:
                 return self.send_json(dict(error=why), 400)
             an = analyse(g, a.me())
-            frame = int(b["frame"])
+            defend = None
+            if b.get("defend"):
+                # punish practice: the master's tries against the same scripted DI and floor option
+                import punish
+                d = b["defend"]
+                try:
+                    defend, frame = punish.spec(g, an["me"]["port"], an["opp"]["port"], int(d["start"]), d.get("di", "recorded"),
+                                                d.get("tech", "bot"), d.get("getup"))
+                except ValueError as e:
+                    return self.send_json(dict(error=str(e)), 400)
+            else:
+                frame = int(b["frame"])
             frame = max(0, min(frame, an["last"] - 2))
-            job = a.jobs.submit("branch", g, an, frame=frame, k=min(32, int(b.get("k", 16))), horizon=int(b.get("horizon", 0)))
+            job = a.jobs.submit("branch", g, an, frame=frame, k=min(32, int(b.get("k", 16))), horizon=int(b.get("horizon", 0)),
+                                **(dict(defend=defend) if defend else {}))
             return self.send_json(job)
         if p == "/api/live":
             b = self.body()
             g = a.lib.by_id.get(b.get("game"))
             if not g:
                 return self.send_json(dict(error="That game isn't in your replay folder (it may have been moved or deleted)."), 404)
-            why = support(g, a.me())
+            why = support(g, a.me()) or sim_note(g["path"])
             if why:
                 return self.send_json(dict(error=why), 400)
             an = analyse(g, a.me())
@@ -1518,7 +1574,18 @@ class Handler(BaseHTTPRequestHandler):
                 hit = next((HOME / "branches" / fl["job"]).glob(f"branch_*_{fl['try']}.slp"), None)
                 if hit:
                     script = {an["me"]["port"]: str(hit)}
-            sess = a.start_live(g, an, frame, lab=lab, lead=lead, script=script)
+            defend = None
+            if b.get("defend") and not lab:
+                # punish practice: the opponent's DI and floor option after one of your hits
+                import punish
+                d = b["defend"]
+                try:
+                    defend, frame = punish.spec(g, an["me"]["port"], an["opp"]["port"], int(d["start"]), d.get("di", "recorded"),
+                                                d.get("tech", "bot"), d.get("getup"))
+                except ValueError as e:
+                    return self.send_json(dict(error=str(e)), 400)
+                lead = max(lead, frame - defend["start"] + 30)
+            sess = a.start_live(g, an, frame, lab=lab, lead=lead, script=script, defend=defend)
             return self.send_json(dict(sess.status(), id=sess.id, bot_kind=sess.bot_kind))
         m = re.fullmatch(r"/api/live/(\w+)/(pad|go|stop)", p)
         if m:
@@ -1539,7 +1606,7 @@ class Handler(BaseHTTPRequestHandler):
             g = a.lib.by_id.get(b.get("game"))
             if not g:
                 return self.send_json(dict(error="That game isn't in your replay folder (it may have been moved or deleted)."), 404)
-            why = support(g, a.me())
+            why = support(g, a.me()) or sim_note(g["path"])
             if why:
                 return self.send_json(dict(error=why), 400)
             an = analyse(g, a.me())
@@ -1554,7 +1621,7 @@ class Handler(BaseHTTPRequestHandler):
             g = a.lib.by_id.get(b.get("game"))
             if not g:
                 return self.send_json(dict(error="That game isn't in your replay folder (it may have been moved or deleted)."), 404)
-            why = support(g, a.me())
+            why = support(g, a.me()) or sim_note(g["path"])
             if why:
                 return self.send_json(dict(error=why), 400)
             an = analyse(g, a.me())
@@ -1565,7 +1632,7 @@ class Handler(BaseHTTPRequestHandler):
             g = a.lib.by_id.get(b.get("game"))
             if not g:
                 return self.send_json(dict(error="That game isn't in your replay folder (it may have been moved or deleted)."), 404)
-            why = support(g, a.me())
+            why = support(g, a.me()) or sim_note(g["path"])
             if why:
                 return self.send_json(dict(error=why), 400)
             an = analyse(g, a.me())
@@ -1607,6 +1674,8 @@ class Handler(BaseHTTPRequestHandler):
                 rv = a.jobs.reviews[g["id"]]
                 live = lambda c: c.get("state") in ("done", "error") or a.jobs.jobs.get(c.get("job"), {}).get("state") in ("queued", "loading", "running")
                 missing = [p_ for p_ in rv["points"] if p_["tag"] and not live((rv.get("compare") or {}).get(str(p_["frame"]), {}))]
+                if sim_note(g["path"]):       # the simulator here can't replay this game: the review stands without them
+                    missing = []
                 if missing:   # reviewed by the pattern report, or comparisons lost with a restart
                     rv.setdefault("compare", {})
                     rv.setdefault("id", uuid.uuid4().hex[:12])   # (a review made inside another job has none)
@@ -1627,14 +1696,56 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json(dict(error="not found"), 404)
 
 
-def gpu_in_use():
-    """True when another program (training, a game) has the GPU: Drill then stays on the CPU."""
-    try:
-        out = subprocess.run(["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"],
+GPU_BUSY_MB = 4000   # another program holding this much of the card's memory is taken to be training or a game
+GPU_NEED_MB = 3000   # what Drill's models need free
+
+
+def gpu_snapshot():
+    """(other programs on the card as [(pid, name, MiB)], free MiB, percent in use); None without nvidia-smi."""
+    def q(what, fields):
+        out = subprocess.run(["nvidia-smi", f"--query-{what}={fields}", "--format=csv,noheader,nounits"],
                              capture_output=True, text=True, timeout=10).stdout
+        return [[c.strip() for c in l.split(",")] for l in out.splitlines() if l.strip()]
+    try:
+        apps = []
+        for r in q("compute-apps", "pid,used_memory,process_name"):
+            if r[0].isdigit() and int(r[0]) != os.getpid():
+                apps.append((int(r[0]), Path(r[2].split()[0]).name if len(r) > 2 and r[2] else "a program",
+                             int(r[1]) if r[1].isdigit() else 0))
+        g = q("gpu", "memory.free,utilization.gpu")[0]
+        return apps, int(g[0]), int(g[1]) if g[1].isdigit() else 0
     except Exception:
-        return False
-    return any(l.strip() and int(l.strip()) != os.getpid() for l in out.splitlines() if l.strip().isdigit())
+        return None
+
+
+SLOW = "Asking the master takes about a minute instead of a few seconds."
+
+
+def choose_device(cuda, snap):
+    """(device, note): the graphics card unless another program is really using it. A program that
+    only holds a little memory there (a browser, a desktop) doesn't count: Drill used to give up the
+    card for any of them, and nothing said so. note: why it is the processor, for the player."""
+    if not cuda:
+        return "cpu", f"Drill is running on the processor (no NVIDIA graphics card found). {SLOW}"
+    if snap is None:
+        return "cuda", None
+    apps, free, util = snap
+    big = max(apps, key=lambda a: a[2], default=None)
+    if big and big[2] >= GPU_BUSY_MB:
+        return "cpu", (f"Drill is running on the processor, because {big[1]} is using the graphics card "
+                       f"({big[2] / 1024:.1f} GB). {SLOW} Close it and start Drill again to use the card.")
+    if free < GPU_NEED_MB:
+        return "cpu", (f"Drill is running on the processor, because the graphics card has only "
+                       f"{free / 1024:.1f} GB free. {SLOW}")
+    return "cuda", None
+
+
+def old_sim_note():
+    """Said once, on the status: this sim build can't replay every game (seeds.py)."""
+    from rlvr.sim.melee_sim import has_frame_seeds
+    return None if has_frame_seeds() else (
+        "The simulator on this machine is an older build: games recorded with Slippi 3.20 or newer (and a few "
+        "older ones) can't be played out until it is rebuilt (bash tools/build_native_sim.sh).")
 
 
 def main():
@@ -1648,7 +1759,11 @@ def main():
                     help="cuda or cpu (default: cuda if available and no other program is using it, else cpu)")
     a = ap.parse_args()
     import torch
-    dev = a.device or ("cuda" if torch.cuda.is_available() and not gpu_in_use() else "cpu")
+    if a.device:
+        dev, note = a.device, None if a.device != "cpu" else f"Drill was started on the processor (--device cpu). {SLOW}"
+    else:
+        cuda = torch.cuda.is_available()
+        dev, note = choose_device(cuda, gpu_snapshot() if cuda else None)
     # played-out tries are only reachable from the server run that made them (and a page still open on
     # it): drop the ones more than a day old
     for d in (HOME / "branches").glob("*"):
@@ -1656,8 +1771,12 @@ def main():
             shutil.rmtree(d, ignore_errors=True)
     Handler.app = App(dev)
     Handler.app.scripted_player = a.scripted_player
+    Handler.app.device_note = note
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
     print(f"Drill is running: open http://localhost:{srv.server_address[1]}  (models on {dev})", flush=True)
+    for n in (note, sim_note() or old_sim_note()):
+        if n:
+            print(n, flush=True)
     srv.serve_forever()
 
 

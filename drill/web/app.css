@@ -25,6 +25,9 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .ghostbtn { color: var(--dim); padding: 6px 10px; border-radius: 8px; }
 .ghostbtn:hover { color: var(--text); background: var(--panel2); }
 
+/* what the player should know on every page (the models are on the processor, an old simulator build) */
+.notes { flex: none; padding: 7px 20px; font-size: 13px; line-height: 1.45; color: var(--warn); background: rgba(255, 183, 3, .07); border-bottom: 1px solid rgba(255, 183, 3, .25); }
+
 main { flex: 1; min-height: 0; overflow: auto; }
 
 /* buttons */
@@ -182,6 +185,7 @@ input[type=text], select { background: var(--bg); border: 1px solid var(--line);
 .live .ctl{font-size:13px;color:var(--dim);display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .live .dot2{width:8px;height:8px;border-radius:50%;background:#57d68d;display:inline-block}
 .live .keys{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:12px}
+.live .noAdapter{font-size:12.5px;color:var(--dim)}
 .live .speeds{display:flex;gap:6px}
 .live .speeds .on{background:rgba(76,201,240,.18);border-color:rgba(76,201,240,.6);color:#e8ebf2}
 .live .big{font-size:16px;padding:12px}
@@ -228,3 +232,45 @@ input[type=text], select { background: var(--bg); border: 1px solid var(--line);
 /* lab: the left column scrolls as a whole, so the tries list isn't squeezed under the editor card */
 .labcol{overflow:auto}
 .labcol .opts{flex:none;overflow:visible}
+
+/* the game view's lists: Punishes | Biggest swings */
+#listSec{display:flex;flex-direction:column;min-height:0}
+#listSec .tabs{display:flex;gap:6px;margin-bottom:10px}
+#listSec .chips{margin-bottom:8px}
+#listSec .chip{padding:3px 10px;font-size:12.5px}
+.side:not(.has-branch) #listSec{flex:1}
+.side:not(.has-branch) #punSec{flex:1;min-height:0;display:flex;flex-direction:column}
+.side:not(.has-branch) #punSec[hidden]{display:none}
+.punlist{display:flex;flex-direction:column;gap:4px;max-height:210px;overflow:auto;margin:0 -6px}
+.side:not(.has-branch) .punlist{max-height:none;flex:1}
+.side.has-branch .punlist{max-height:118px}
+/* with the master's options listed, the list keeps to the room the swings always had: no filter row, no caption */
+.side.has-branch #punFilter,.side.has-branch #revHead{display:none}
+.side.has-branch #listSec .tabs{margin-bottom:6px}
+/* a live panel (Try it yourself, practice) gets the room; the lists are back when it closes */
+.side:has(.opts .live) .opts{flex:1 1 auto;min-height:0}
+.side:has(.opts .live) #listSec{display:none}
+.pun{border-left:3px solid var(--warn,#ffb703);border-radius:8px}
+.pun.killed{border-left-color:var(--good)}
+.pun.open{background:var(--panel2)}
+.punrow{display:grid;grid-template-columns:48px 1fr auto;gap:2px 8px;align-items:baseline;width:100%;text-align:left;background:transparent;border:0;padding:6px 6px 6px 8px;border-radius:8px;color:inherit}
+.punrow:hover{background:var(--panel2)}
+.punrow .lbl{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pun.open .punrow .lbl{white-space:normal}
+.punrow .dmg{font-weight:700;font-variant-numeric:tabular-nums}
+.punrow .sub{grid-column:2 / 4;font-size:12px;color:var(--faint)}
+.punrow .end{color:var(--warn,#ffb703);font-weight:600}
+.pun.killed .punrow .end{color:var(--good)}
+.punmoves{display:flex;flex-direction:column;gap:2px;padding:2px 8px 8px 58px;font-size:13px}
+.punmove{padding:4px 6px;border-radius:6px;cursor:pointer;display:flex;flex-direction:column;gap:4px}
+.punmove:hover{background:rgba(255,255,255,.04)}
+.punmove.on{background:rgba(76,201,240,.10)}
+.punmove .row2{display:flex;gap:6px;flex-wrap:wrap}
+.punmove .btn.tiny.testbtn{margin-top:0}
+.punmove .gap{font-size:12px;color:var(--warn,#ffb703)}
+.live .chlabel{font-size:12px;text-transform:uppercase;letter-spacing:.6px;color:var(--faint);margin-top:2px}
+.live .choice{display:flex;flex-wrap:wrap;gap:6px;margin-top:-4px}
+.live .choice .btn.tiny{height:26px;line-height:24px;padding:0 9px;font-size:12.5px}
+.live .choice .on{background:rgba(76,201,240,.18);border-color:rgba(76,201,240,.6);color:#e8ebf2}
+.live .punHead{font-size:15px;font-weight:650}
+.live .punDealt{font-size:14px}

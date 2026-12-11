@@ -1,12 +1,14 @@
 import { readIso, keepFiles, keptFiles, forgetFiles } from "/iso.js";
-import { PadReader, KEYS, samePad } from "/pad.js";
+import { PadReader, KEYS, samePad, canReadAdapter, NO_ADAPTER } from "/pad.js";
+import { viewerSender, liveSpeeds, pickSpeed, tallyStats, seekEcho, punishText, punishRows, punishEnded, punishFree, findPunish, sideNote,
+         DI_CHOICES, FLOOR_CHOICES, GETUP_CHOICES, SURPRISE, punishChoice, defendBody, surpriseOrder, punishOutcome, defendWords, triesLine } from "/logic.js";
 
 const $ = (sel, el = document) => el.querySelector(sel);
 const view = $("#view");
 const api = async (path, body) => {
   const r = await fetch(path, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {});
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+  if (!r.ok) throw Object.assign(new Error(j.error || `HTTP ${r.status}`), { status: r.status });
   return j;
 };
 // The simulator requests this page is waiting on. One the player has moved on from (asked about another
@@ -61,27 +63,17 @@ let serverIso = false; // the server reads the game files from Slippi Launcher's
 const viewerSrc = (you) => `/viewer/embed.html?mini=1&controllers=off&hudslots=game&you=${you}` + (serverIso ? "&files=/gamefiles/" : "&renderer=svg");
 const GHOST_ALPHA = 0.45;   // ghost opacity in the 3D view (the viewer's default is 0.9)
 const ME_COL = "#4cc9f0", OPP_COL = "#f25f5c";   // the timeline's "your percent" / "opponent's percent" colors
-// The viewer can't take a new replay while it's still loading one (a second load then never
-// finishes, seen with slow loads). Loads go one at a time: one asked for meanwhile waits, and
-// replaces any other waiting; the viewer's "loaded" for a load that was overtaken is not passed on.
-function viewerSender(iframe) {
-  let since = 0, next = null;
-  const raw = (m) => iframe.contentWindow?.postMessage(m, "*");
-  const send = (m) => {
-    if (m.type === "load") {
-      if (since && performance.now() - since < 30000) { next = m; return; }   // (a load that never answered: go on after 30 s)
-      since = performance.now();
-    }
-    raw(m);
-  };
-  // call on the viewer's "loaded"; true when it was for the newest load asked for
-  const loaded = () => { since = 0; if (next) { const m = next; next = null; send(m); return false; } return true; };
-  return { send, loaded };
-}
-function feedViewer(iframe, send, url, name, frame) {
+// A click on the 3D view gives it the keyboard, and the page's keys (Space, the arrows, M, T, Esc, the
+// keyboard as a controller) stop doing anything: the page takes the keyboard back.
+const keysBack = () => setTimeout(() => { const a = document.activeElement; if (a?.id === "player") { a.blur(); window.focus(); } }, 0);
+window.addEventListener("blur", keysBack);
+// (loads go to the viewer through viewerSender, logic.js: one at a time, never the replay already shown)
+function feedViewer(iframe, viewer, url, name, frame) {
   try { const st = iframe.contentDocument.createElement("style"); st.textContent = "html,body,.bg-white{background:#05070b!important}"; iframe.contentDocument.head.appendChild(st); } catch {}
+  try { iframe.contentWindow.addEventListener("focus", keysBack); } catch {}    // (also when this window wasn't the one with the keyboard before the click)
+  const send = viewer.send;
   if (!serverIso && gameFiles) send({ type: "gameFiles", files: gameFiles });
-  send({ type: "load", url, name, frame });
+  viewer.boot({ type: "load", url, name, frame });
   send({ type: "ghostAlpha", alpha: GHOST_ALPHA });
   if (!serverIso && gameFiles) setTimeout(() => send({ type: "renderer", renderer: "3d" }), 50);
 }
@@ -97,6 +89,9 @@ async function route() {
   if (gameFiles === null) gameFiles = (await keptFiles().catch(() => null)) || false;
   const st = await api("/api/status").catch(() => null);
   if (routeStale(mine)) return;
+  // what the player should know on every page: the models are on the processor (slow), the simulator is an older build
+  const notes = st ? [st.device_note, st.sim?.note].filter(Boolean) : [];
+  $("#notes").hidden = !notes.length; $("#notes").innerHTML = notes.map((n) => `<div>${esc(n)}</div>`).join("");
   if (!st) { view.innerHTML = `<div class="setup"><h1>Can't reach Drill</h1><p class="lead">The Drill program isn't running. Start it and reload this page.</p></div>`; return; }
   serverIso = !!st.iso?.ok;
   if (h.startsWith("/setup") || !(serverIso || gameFiles) || !st.me || !st.replay_dir_exists) return setup(st);
@@ -104,8 +99,9 @@ async function route() {
     const lm = h.match(/^\/lab\/(\w+)(?:\?f=(-?\d+))?/);
     if (lm) return await lab(lm[1], lm[2] != null ? +lm[2] : null, mine);
     if (h.startsWith("/patterns")) return await patterns(st, mine);
-    const m = h.match(/^\/game\/(\w+)(?:\?f=(-?\d+))?/);
-    if (m) return await game(m[1], st, m[2] != null ? +m[2] : null, mine);
+    // #/game/<id>, ?f=<frame> to open at a frame, ?punish=<script_start> to open one of the player's hits for practice
+    const m = h.match(/^\/game\/(\w+)(?:\?(.*))?$/);
+    if (m) { const qs = new URLSearchParams(m[2] || ""), num = (k) => (/^-?\d+$/.test(qs.get(k) || "") ? +qs.get(k) : null); return await game(m[1], st, num("f"), mine, num("punish")); }
     return await library(st, mine);
   } catch (e) {
     if (routeStale(mine)) return;
@@ -141,6 +137,7 @@ async function setup(st) {
   const s1 = $("#s1"), s2 = $("#s2");
   const refresh = async () => {
     const s = await api("/api/status");
+    if (!s1.isConnected) return;     // left the setup page meanwhile
     serverIso = !!s.iso?.ok;
     s1.classList.toggle("ok", serverIso || !!gameFiles);
     if (serverIso) {
@@ -228,12 +225,12 @@ async function library(st, gen) {
 }
 
 // ── game view ────────────────────────────────────────────────────────────────────────────
-async function game(id, st, startAt = null, gen) {
+async function game(id, st, startAt = null, gen, punishAt = null) {
   view.innerHTML = `<div class="lib"><div class="empty">Loading the game…</div></div>`;
   const g = await api(`/api/game/${id}`);
   if (routeStale(gen)) return;
   const s = g.summary;
-  crumbs(`<a href="#/">Your games</a> › <b>${esc(s.me.char_name)} vs ${esc(s.opp.char_name)}</b> <span class="faint">· ${esc(s.stage)} · ${esc(fmtDate(s.start))}</span>`);
+  crumbs(`<a href="#/">Your games</a> › <b>${esc(s.me?.char_name ?? "Game")}${s.opp ? ` vs ${esc(s.opp.char_name)}` : ""}</b> <span class="faint">· ${esc(s.stage)} · ${esc(fmtDate(s.start))}</span>`);
   if (s.unsupported) { view.innerHTML = `<div class="setup"><h1>Can't review this game</h1><p class="lead">${esc(s.unsupported)}</p><a class="btn" href="#/">Back to your games</a></div>`; return; }
   const youPort = s.me.port + 1;
   view.innerHTML = `
@@ -257,6 +254,7 @@ async function game(id, st, startAt = null, gen) {
       <div class="legend" id="legend"><span><i style="background:var(--me)"></i>Your percent</span><span><i style="background:var(--opp)"></i>Opponent's percent</span><span><i style="background:#8b93a7;height:8px;width:2px"></i>Your decisions</span><span id="revState" class="faint"></span></div>
     </div>
     <aside class="side">
+      ${s.sim_note ? `<div class="sec"><div class="warnline" id="simNote" style="margin:0">${esc(s.sim_note)}</div></div>` : ""}
       <div class="sec">
         <h3>This moment</h3>
         <div class="moment" id="moment"></div>
@@ -265,27 +263,39 @@ async function game(id, st, startAt = null, gen) {
         <div class="progress" id="prog" hidden><div class="dim" id="progMsg"></div><div class="bar"><i></i></div></div>
         <div class="hint"><span><kbd>Space</kbd> play</span><span><kbd>←</kbd><kbd>→</kbd> frame</span><span><kbd>[</kbd><kbd>]</kbd> decisions</span></div>
       </div>
-      <div class="opts" id="opts"><div class="dim" style="padding:6px 4px">Pause on a moment, or pick one from Biggest swings below, then ask what a master would do. You'll see what the master most likely does from that exact spot, in slow motion over your game.</div></div>
-      <div class="sec" id="revSec" hidden><h3 id="revHead">Biggest swings</h3><div id="revList" class="revlist"></div></div>
+      <div class="opts" id="opts">${s.sim_note ? "" : `<div class="dim" style="padding:6px 4px">Pause on a moment, or pick one from Biggest swings below, then ask what a master would do. You'll see what the master most likely does from that exact spot, in slow motion over your game.</div>`}</div>
+      <div class="sec" id="listSec">
+        <div class="tabs"><button class="chip on" data-tab="pun">Punishes</button><button class="chip" data-tab="rev">Biggest swings</button></div>
+        <div id="punSec"><div class="chips" id="punFilter"></div><div id="punList" class="punlist"><div class="dim">Finding your punishes…</div></div></div>
+        <div id="revSec" hidden><h3 id="revHead"></h3><div id="revList" class="revlist"><div class="dim" id="revWait">Reviewing the game…</div></div></div>
+      </div>
     </aside>
   </div>`;
   const frame0 = g.series.frame0, last = g.last;
+  const simOff = !!s.sim_note;     // the simulator here can't replay this game: nothing that plays it out
+  if (simOff) for (const b of ["#ask", "#tryIt", "#toLab"]) $(b).disabled = true;
   const pts = g.points.map((p) => p.frame);
   let cur = startAt ?? g.points[0]?.frame ?? 0, running = false, ready = false, branch = null, focus = null, hidden = new Set(), review = null, alive = true;
   let back = null, backRow = null, backEx = 0;   // "could you have avoided this spot?" result and the row being watched
+  // the viewer's answers to seeks: one to an earlier seek isn't where the page is (logic.js seekEcho)
+  const echo = seekEcho((m) => { if (!alive) return; cur = m.frame; running = m.running; tick(); live.frame(); });
   const iframe = $("#player");
-  const viewer = viewerSender(iframe), send = viewer.send;
+  const viewer = viewerSender(iframe, () => { if (!alive) return; ready = true; $("#over").hidden = true; send({ type: "ghostAlpha", alpha: GHOST_ALPHA }); live.loaded(); },
+    (why) => { if (alive && !live.failed(why)) toast(`The game view couldn't load that replay: ${why}`, 6000); });
+  const send = viewer.send;
   const replayUrl = `/api/game/${id}/replay.slp`;
 
   const onMsg = (e) => {
     if (e.source !== iframe.contentWindow) return;
     const m = e.data || {};
     if (m.type === "frame") {
+      if (!echo.takes(m)) { running = false; tick(); return; }
       cur = m.frame; running = m.running; tick();
       if (!live.on() && loop && running && cur >= loop[1]) { seek(loop[0]); send({ type: "play" }); }
       live.frame();
     }
-    else if (m.type === "loaded") { if (!viewer.loaded()) return; ready = true; $("#over").hidden = true; send({ type: "ghostAlpha", alpha: GHOST_ALPHA }); live.loaded(); }
+    else if (m.type === "loaded") viewer.loaded(m.url);
+    else if (m.type === "error") viewer.failed(m);
     else if (m.type === "renderer") {
       const bad = m.renderer === "3d" && m.reason;
       $("#over").hidden = !bad;
@@ -293,7 +303,7 @@ async function game(id, st, startAt = null, gen) {
     }
   };
   window.addEventListener("message", onMsg);
-  iframe.addEventListener("load", () => feedViewer(iframe, send, replayUrl, s.file, cur));
+  iframe.addEventListener("load", () => feedViewer(iframe, viewer, replayUrl, s.file, cur));
 
   // timeline
   const tl = $("#tl"), cv = $("#tlc"), ctx = cv.getContext("2d");
@@ -363,7 +373,7 @@ async function game(id, st, startAt = null, gen) {
       : `<span class="dim">${head || `${fmtTimeFine(cur)} into the game.`}</span>`;
     drawTl();
   }
-  function seek(f) { cur = f; send({ type: "seek", frame: f }); tick(); }
+  function seek(f) { cur = f; echo.sent(f); send({ type: "seek", frame: f }); tick(); }
   // stepping frames inside the try being watched keeps watching it; stepping out of it lets go
   const step = (d) => { const f = Math.max(frame0, Math.min(last, cur + d)); if (loop && (f < loop[0] || f > loop[1])) release(); send({ type: "pause" }); seek(f); };
   $("#play").onclick = () => send({ type: "toggle" });
@@ -410,31 +420,40 @@ async function game(id, st, startAt = null, gen) {
   // replay is still in the viewer, where a seek to a game frame would wrap around the attempt)
   function leave() { if (live.open() && !live.on()) live.end(false); release(); }
   let asking = 0;      // the newest ask; an older one's answer is dropped
-  async function ask(at) {
+  // pun: {args, defend}: the master's tries after one of the player's hits, against the opponent's
+  // scripted option (punish practice), not from the frame shown. Its request is made before
+  // anything changes, and a refusal is thrown: the practice panel is still up to show the sentence.
+  async function ask(at, pun = null) {
     const f = typeof at === "number" ? at : cur, mine = ++asking;
     const stale = () => !alive || mine !== asking;   // left this page, or asked about another moment since
     cancelJobs();        // the previous moment's ask, tests and earlier decisions: nobody is waiting for them
     send({ type: "pause" });
+    let job = null;
+    if (pun) {
+      job = await api("/api/branch", { game: id, k: 16, horizon: 0, defend: pun.defend });
+      if (stale()) { cancelJob(job.id); return; }
+      if (live.open()) live.end(true);
+    }
     $("#ask").disabled = true; $("#prog").hidden = false; $("#progMsg").textContent = "Starting…";
     $("#prog .bar i").style.width = "0%";
     try {
-      const job = await api("/api/branch", { game: id, frame: f, k: 16 });
+      job ||= await api("/api/branch", { game: id, frame: f, k: 16 });
       if (stale()) { cancelJob(job.id); return; }
       const left = timer();
       const j = await waitJob(job, (j) => {
         if (stale()) return;
-        $("#progMsg").textContent = j.state === "queued" ? "Waiting for the simulator…" : j.state === "loading" ? "Loading the models (first time only)…" : `Trying it ${j.k} ways from this exact moment…${left(j.progress)}`;
+        $("#progMsg").textContent = j.state === "queued" ? "Waiting for the simulator…" : j.state === "loading" ? "Loading the models (first time only)…" : `Trying it ${j.k} ways ${pun ? "against that option" : "from this exact moment"}…${left(j.progress)}`;
         $("#prog .bar i").style.width = `${Math.round((j.progress || 0) * 100)}%`;
       });
       if (stale()) return;
       if (!j) throw new Error("That request was cancelled.");
-      branch = j; back = null; backRow = null;
+      branch = pun ? { ...j, punish: pun.args } : j; back = null; backRow = null;
       groups = makeGroups(j); sel = 0; ex = 0; tests = []; testRow = null; testEx = 0;
       document.querySelector(".side")?.classList.add("has-branch");
       // while Try it yourself has the viewer and the panel, the answer waits: back() lists it
       if (!live.open()) { watch(); showOptions(); }
     } catch (e) { if (stale()) return; toast(e.message, 5000); }
-    $("#ask").disabled = live.on(); $("#prog").hidden = true;
+    $("#ask").disabled = live.on() || simOff; $("#prog").hidden = true;
   }
   $("#ask").onclick = () => ask();
 
@@ -490,11 +509,49 @@ async function game(id, st, startAt = null, gen) {
   // play the chosen line from just before the moment, on repeat
   function watch() {
     if (!branch) return;
-    const a = Math.max(frame0, branch.frame - 20), e = Math.min(last, branch.frame + (branch.horizon || 90));
+    // (the master against a scripted option: from just before the player's hit)
+    const a = Math.max(frame0, (branch.defend ? branch.defend.start : branch.frame) - 20), e = Math.min(last, branch.frame + (branch.horizon || 90));
     setGhosts();
     enter(a, e);
   }
+  // the master's tries after one of the player's hits, against the opponent's scripted option
+  function showPunishTries() {
+    const b = branch, k = b.options.length, p = b.punish.punish;
+    const row = (g, n) => {
+      const on = !!loop && sel === n, o = g.tries[ex % g.tries.length], t = triesLine(g.tries);
+      return `<div class="opt ${on ? "focus" : ""}" data-g="${n}">
+        <div class="dot" style="background:${on ? ME_COL : "#3a4150"}"></div>
+        <div><div class="lbl">${esc(g.label)}</div>
+          <div class="res"><span class="share"><i style="width:${Math.round(g.share * 100)}%;background:#8b93a7"></i></span> ${g.tries.length} of ${k} tries${g.other ? `: ${esc(g.tries.map((o) => o.group || o.label).join(", "))}` : ""}</div>
+          <div class="res hitline">${esc(t.text)}</div>
+          ${on ? `<div class="res" style="margin-top:6px">${g.tries.length > 1 ? `<button class="btn tiny" data-step="-1">‹</button> try ${ex % g.tries.length + 1} of ${g.tries.length} <button class="btn tiny" data-step="1">›</button> · ` : ""}this try ${esc(triesLine([o]).text)}: ${esc(o.label)} · <a class="dl" href="${o.url}" download="punish_${b.defend.start}_${o.i}.slp" title="Save this try as a replay file">.slp</a></div>` : ""}
+        </div>
+        <div style="text-align:right"><span class="net ${t.hit ? "pos" : "zero"}">${t.dealt}%</span><div class="faint" style="font-size:11px">dealt</div></div></div>`;
+    };
+    $("#opts").innerHTML = `
+      <div class="summary" id="punTries">What the master tried after your <b>${esc(p.name)}</b> at ${fmtTimeTenth(p.at)}, against: ${esc(defendWords(b.defend))}. ${k} tries: ${esc(triesLine(b.options).text)}. Frames count from when you could move. Best expected result first.</div>
+      <div class="row2" style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn tiny testbtn" id="punPractice" style="margin-top:0" title="Play from this hit yourself, against the same option">Practice it yourself</button>
+        ${loop ? `<button class="btn tiny" id="stopWatch" title="Stop repeating this try and go back to the plain replay">Back to your game <kbd>Esc</kbd></button>` : ""}</div>
+      ${loop ? "" : `<div class="faint" style="font-size:12.5px">Click a line to watch it over your game.</div>`}
+      <div class="ghosttoggles"><span class="faint">Show</span>
+        <button class="btn tiny gt me" data-ghost="me" title="Show or hide the master's ghost">Master ghost</button>
+        <button class="btn tiny gt opp" data-ghost="opp" title="Show or hide the opponent's ghost">Opponent ghost</button>
+        <span class="faint"><kbd>G</kbd> both</span></div>
+      ${groups.map(row).join("")}`;
+    $("#opts").querySelectorAll(".opt[data-g]").forEach((el) => (el.onclick = (e) => {
+      if (e.target.closest("a")) return;
+      const n = +el.dataset.g, st = e.target.closest("[data-step]");
+      if (st) ex = (ex + +st.dataset.step + groups[n].tries.length) % groups[n].tries.length;
+      else if (sel !== n) { sel = n; ex = 0; }
+      watch(); showOptions();
+    }));
+    $("#punPractice").onclick = () => live.start(b.punish);
+    const sw = $("#stopWatch"); if (sw) sw.onclick = () => { send({ type: "pause" }); release(); };
+    $("#opts").querySelectorAll("[data-ghost]").forEach((bt) => (bt.onclick = () => toggleGhost(bt.dataset.ghost)));
+    drawGhostToggles();
+  }
   function showOptions() {
+    if (branch.defend) return showPunishTries();
     const b = branch, you = b.you, k = b.options.length;
     const yv = net(you);
     // the headline: the best move the master tried more than once, if it beats what you did by more than luck
@@ -567,14 +624,19 @@ async function game(id, st, startAt = null, gen) {
   // ── Try it yourself (makeLive, below) ──
   const live = makeLive({
     id, s, send, iframe, panel: () => $("#opts"), cur: () => cur,
-    busy: (b) => { $("#tryIt").disabled = b; $("#ask").disabled = b; if (b) release(); },
-    youScore: (a) => (branch?.frame === a.frame && valued() ? net(branch.you) : null),
+    busy: (b) => { $("#tryIt").disabled = b || simOff; $("#ask").disabled = b || simOff; if (b) release(); },
+    youScore: (a) => (branch?.frame === a.frame && !branch.defend && valued() ? net(branch.you) : null),
+    master: (a, defend) => ask(null, { args: a, defend }),
     watch: (st) => enter(Math.max(frame0, st.moment - 20), Math.min(last, st.end)),
     back: (a) => {
       if (!alive) return;
       release();
       send({ type: "speed", fps: speed });   // live play ran the viewer at full speed
-      send({ type: "load", url: replayUrl, name: s.file, frame: a?.frame ?? cur });
+      // (the page is at that frame from now, not when the viewer has the game back: the side panel
+      // doesn't shift a moment after it's drawn)
+      cur = a?.frame ?? cur; running = false; echo.sent(cur);
+      send({ type: "load", url: replayUrl, name: s.file, frame: cur });
+      tick();
       if (branch) showOptions();
       else $("#opts").innerHTML = `<div class="dim" style="padding:6px 4px">Pause on a moment, or pick one from Biggest swings below, then ask what a master would do, or try it yourself.</div>`;
     },
@@ -700,12 +762,78 @@ async function game(id, st, startAt = null, gen) {
     } catch (e) { goingBack.delete(at); if (alive) { toast(e.message, 5000); if (here()) drawBack(); } }
   }
 
+  // ── Punishes: the player's conversions, and practice from one of their hits (makeLive, punish) ──
+  let tab = localStorage.getItem("gameTab") === "rev" ? "rev" : "pun";
+  function showTab(t) {
+    tab = t; localStorage.setItem("gameTab", t);
+    $("#punSec").hidden = t !== "pun"; $("#revSec").hidden = t !== "rev";
+    document.querySelectorAll("#listSec [data-tab]").forEach((b) => b.classList.toggle("on", b.dataset.tab === t));
+  }
+  document.querySelectorAll("#listSec [data-tab]").forEach((b) => (b.onclick = () => showTab(b.dataset.tab)));
+  showTab(punishAt != null ? "pun" : tab);
+  let pun = null, punShow = "all", punOpen = null, punMove = null;   // the conversions; the filter; the open row (its start_frame) and chosen move (its script_start)
+  const lead = (f) => Math.max(frame0, f - 60);      // a row opens a second before its first hit
+  function drawPun() {
+    const el = $("#punList");
+    if (!el || !pun) return;
+    $("#punFilter").innerHTML = [["all", "All"], ["drops", "Not a kill"], ["opp", "Theirs"]].map(([k, n]) =>
+      `<button class="chip ${k === punShow ? "on" : ""}" data-pf="${k}">${n} <span class="faint">${punishRows(pun, k).length}</span></button>`).join("");
+    $("#punFilter").querySelectorAll("[data-pf]").forEach((b) => (b.onclick = () => { punShow = b.dataset.pf; drawPun(); }));
+    const mine = punShow !== "opp";
+    el.innerHTML = punishRows(pun, punShow).map((cv) => {
+      const open = punOpen === cv.start_frame, free = punishFree(cv);
+      const moves = !open ? "" : `<div class="punmoves">${cv.moves.map((m) => {
+        const on = m.script_start === punMove;
+        return `<div class="punmove ${on ? "on" : ""}" data-m="${m.script_start}">
+          <div><b>${esc(m.name)}</b> <span class="faint">at ${Math.round(m.victim_pct)}% · +${Math.round(m.damage)}%${m.floor ? ` · then ${esc(m.floor)}${m.floor_dir ? ` ${esc(m.floor_dir)}` : ""}${m.getup ? `, ${esc(m.getup)}${m.getup_dir ? ` ${esc(m.getup_dir)}` : ""}` : ""}` : ""}</span></div>
+          ${on && mine ? `<div class="row2"><button class="btn tiny testbtn" data-prac="1" ${simOff ? "disabled" : ""} title="Play from this hit again, with the opponent taking the DI and the floor option you choose">Practice from this hit</button><button class="btn tiny" data-link="1" title="Copy a link that opens this hit for practice">Copy link</button></div>` : ""}
+          ${m.next_true === false ? `<div class="gap">${mine ? "they" : "you"} could act${m.next_gap > 0 ? ` ${m.next_gap} frame${m.next_gap === 1 ? "" : "s"}` : ""} before the next hit</div>` : ""}</div>`;
+      }).join("") || `<div class="faint">No hit landed.</div>`}</div>`;
+      return `<div class="pun ${cv.did_kill ? "killed" : "dropped"} ${open ? "open" : ""}" data-s="${cv.start_frame}">
+        <button class="punrow"><span class="mono">${fmtTimeTenth(cv.start_frame)}</span><span class="lbl">${esc(punishText(cv))}</span><span class="dmg">${Math.round(cv.damage)}%</span>
+          <span class="sub">${Math.round(cv.start_pct)}% → ${Math.round(cv.end_pct)}% · <b class="end">${esc(punishEnded(cv))}</b>${free ? ` · ${free}` : ""}</span></button>${moves}</div>`;
+    }).join("") || `<div class="dim">${punShow === "drops" ? "Every punish in this game was a kill." : "None in this game."}</div>`;
+    el.querySelectorAll(".pun").forEach((row) => {
+      const cv = pun.find((x) => x.start_frame === +row.dataset.s && (x.by === "me") === mine);
+      row.querySelector(".punrow").onclick = () => {
+        if (punOpen === cv.start_frame) { punOpen = punMove = null; drawPun(); return; }
+        punOpen = cv.start_frame; punMove = cv.moves.length ? cv.moves[cv.moves.length - 1].script_start : null;
+        leave(); send({ type: "pause" }); seek(lead(cv.start_frame));
+        drawPun();
+        $("#punList .pun.open")?.scrollIntoView({ block: "nearest" });
+      };
+      row.querySelectorAll(".punmove").forEach((mr) => (mr.onclick = (e) => {
+        const m = cv.moves.find((x) => x.script_start === +mr.dataset.m);
+        if (e.target.closest("[data-prac]")) return practicePunish(cv, m);
+        if (e.target.closest("[data-link]")) { const url = `${location.origin}${location.pathname}#/game/${id}?punish=${m.script_start}`; navigator.clipboard?.writeText(url).then(() => toast("Link copied"), () => toast(url, 8000)); return; }
+        punMove = m.script_start;
+        leave(); send({ type: "pause" }); seek(Math.max(frame0, m.frame - 30));
+        drawPun();
+      }));
+    });
+  }
+  const practicePunish = (cv, m) => live.start({ punish: { start: m.script_start, name: m.name, dx: m.dx, at: m.frame, pct: m.victim_pct }, frame: lead(cv.start_frame), refused: {} });
+  // a link's hit: its row opened, the viewer a second before it, and the practice panel up
+  function openPunish(start) {
+    const hit = findPunish(pun, start);
+    if (!hit) return toast("That hit isn't in this game's punishes.", 5000);
+    punShow = hit.conv.by === "me" ? "all" : "opp"; punOpen = hit.conv.start_frame; punMove = start;
+    showTab("pun"); seek(lead(hit.conv.start_frame)); drawPun();
+    $("#punList .pun.open")?.scrollIntoView({ block: "nearest" });
+    if (hit.conv.by === "me" && !simOff) practicePunish(hit.conv, hit.move);
+  }
+  api(`/api/punishes/${id}`).then((r) => {
+    if (!alive) return;
+    pun = r.conversions; drawPun();
+    if (punishAt != null) openPunish(punishAt);
+  }, (e) => { if (alive) { $("#punFilter").innerHTML = ""; $("#punList").innerHTML = `<div class="dim">${esc(e.message)}</div>`; } });
+
   async function loadReview() {
     $("#revState").textContent = "Reviewing the game…";
     try {
       let j = await api("/api/review", { game: id }); const left = timer();
       while (j.state && j.state !== "done" && j.state !== "error") {
-        await new Promise((r) => setTimeout(r, 500)); j = await api(`/api/job/${j.id}`);
+        await new Promise((r) => setTimeout(r, 500)); if (!alive) return; j = await api(`/api/job/${j.id}`);
         if (alive && j.progress > 0) $("#revState").textContent = `Reviewing the game… ${Math.round(j.progress * 100)}%${left(j.progress)}`;
       }
       if (j.state === "error") throw new Error(j.error);
@@ -723,14 +851,20 @@ async function game(id, st, startAt = null, gen) {
         if (!k || !review || !alive) break;
         review.compare = k.compare; drawList();
       }
-    } catch (e) { $("#revState").textContent = ""; if (!/No review model/.test(e.message)) toast(e.message, 4000); }
+    } catch (e) {
+      if (!alive) return;
+      const m = $("#revState"); if (m) m.textContent = "";
+      const none = /No review model/.test(e.message), w = $("#revWait");
+      if (w) w.textContent = none ? "This character has no review model yet." : "The review didn't finish.";
+      if (!none) toast(e.message, 4000);
+    }
   }
   loadReview();
   function drawList() {
     const tagged = review.points.filter((p) => p.tag).sort((a, b) => a.frame - b.frame);
-    $("#revSec").hidden = !tagged.length;
+    if (!tagged.length) { $("#revList").innerHTML = `<div class="dim">No big swings in this game.</div>`; return; }
     const pending = Object.values(review.compare || {}).filter((c) => c.state !== "done" && c.state !== "error").length;
-    $("#revHead").innerHTML = `Biggest swings <span class="faint" style="text-transform:none;letter-spacing:0;font-weight:400">${pending ? `· comparing with the master… ${tagged.length - pending}/${tagged.length}` : "· you vs the master (gaps under 8 are within luck)"}</span>`;
+    $("#revHead").innerHTML = `<span class="faint" style="text-transform:none;letter-spacing:0;font-weight:400">${pending ? `Comparing with the master… ${tagged.length - pending}/${tagged.length}` : "You vs the master (gaps under 8 are within luck)"}</span>`;
     $("#revList").innerHTML = tagged.map((p) => {
       const c = review.compare?.[String(p.frame)];
       const vs = c?.state === "done" && c.model != null && c.you != null ? c.you - c.model : null;
@@ -740,7 +874,7 @@ async function game(id, st, startAt = null, gen) {
       const sub = vs != null && vs <= -8 && c.best ? `<span class="faint sub">master: ${esc(c.best)}</span>` : "";
       return `<button class="rev ${p.tag}" data-f="${p.frame}"><span class="mono">${fmtTimeTenth(p.frame)}</span><span class="lbl">${esc(p.did)}${sub}</span>${right}</button>`;
     }).join("");
-    $("#revList").querySelectorAll(".rev").forEach((b) => (b.onclick = () => { leave(); send({ type: "pause" }); seek(+b.dataset.f); ask(+b.dataset.f); }));
+    $("#revList").querySelectorAll(".rev").forEach((b) => (b.onclick = () => { leave(); send({ type: "pause" }); seek(+b.dataset.f); if (!simOff) ask(+b.dataset.f); }));
   }
 
   const onKey = (e) => {
@@ -759,45 +893,63 @@ async function game(id, st, startAt = null, gen) {
     else if (e.key === "m" || e.key === "M") !$("#ask").disabled && ask();
   };
   window.addEventListener("keydown", onKey);
-  cleanup = () => { alive = false; live.end(true); window.removeEventListener("message", onMsg); window.removeEventListener("keydown", onKey); ro.disconnect(); };
+  cleanup = () => { alive = false; echo.stop(); live.end(true); window.removeEventListener("message", onMsg); window.removeEventListener("keydown", onKey); ro.disconnect(); };
   tick();
 }
 
 // ── Try it yourself / Practice: play a moment live against the bot (server: live.py, on the CPU) ──
-// c: {id, s, send, iframe, panel(), cur(), busy(on), youScore(args), watch(status), back(args)}.
+// c: {id, s, send, iframe, panel(), cur(), busy(on), youScore(args), watch(status), back(args),
+// master?(args, defend): the master's tries against a punish practice option (closes this panel)}.
 // args: {frame, ghost?, follow?, label?, master?, masterSe?, practice?, target?} for a moment of the
 // game, or {lab: {at, place, states}}. practice: reps on a loop (each rep resets to the moment by
 // itself), each checked for the master's first move (`target`, as the tries are grouped) and scored.
+// Or {punish: {start, name, dx, at, pct}, frame, refused: {}}: one of the player's hits again (start:
+// its script_start), with the opponent taking the DI and floor option chosen in the panel.
 const PAD = new PadReader();   // one for the page: a connected GameCube adapter stays connected across views
-const LIVE_SPEEDS = [[1, "Full speed"], [0.75, "¾"], [0.5, "½"], [0.25, "¼"]];
 const REP_LEAD = 20;     // frames of the real game before the moment on practice reps after the first (the first: 60)
 const REP_PAUSE = 2000;  // ms a rep's result stays up before the next rep starts
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// The attempts this page has on the server that haven't ended. One left there (ready to start, or being
+// played) keeps the server's other work waiting, so they're stopped when the page is closed or reloaded.
+const liveOpen = new Set();
+window.addEventListener("pagehide", () => { for (const id of liveOpen) fetch(`/api/live/${id}/stop`, { method: "POST", keepalive: true }).catch(() => {}); });
 const sgn0 = (v) => { const x = Math.round(v); return x > 0 ? `+${x}` : `${x === 0 ? 0 : x}`; };
+// punish practice: what the opponent does, as last chosen (kept between visits)
+const PUNISH = punishChoice((() => { try { return JSON.parse(localStorage.getItem("punishChoice")); } catch { return null; } })());
+let liveMax = null;      // the last attempt's top speed (the server measures it as an attempt gets ready)
 function makeLive(c) {
-  let on = false, sess = null, src = null, onLoaded = null, again = null, args = null, speed = 1, playing = null;
+  let on = false, sess = null, src = null, onLoaded = null, again = null, args = null, speed = 1, want = 1, playing = null;   // want: the speed the player picked; speed: what this attempt runs at
   let reps = null, paused = false, skip = false, you = null;   // practice: the reps so far, the between-reps pause
+  let onFailed = null;     // the viewer couldn't load what onLoaded waits for
   const pad = PAD;
   const panel = (html) => { c.panel().innerHTML = `<div class="live">${html}</div>`; };
   const q = (sel) => c.panel().querySelector(sel);
   const controllerLine = () => `<div class="ctl"><span class="dot2"></span>Controller: <b class="ctlName">${esc(pad.source())}</b>
-      ${navigator.usb && !pad.adapter ? `<button class="btn tiny gcAdapter">Use a GameCube adapter</button>` : ""}</div>
+      ${canReadAdapter() && !pad.adapter ? `<button class="btn tiny gcAdapter">Use a GameCube adapter</button>` : ""}</div>
+      ${canReadAdapter() ? "" : `<div class="faint noAdapter">${NO_ADAPTER}</div>`}
       <div class="faint keys" ${pad.source() === "keyboard" ? "" : "hidden"}>${KEYS.map(([k, v]) => `<span><kbd>${k}</kbd> ${v}</span>`).join("")}</div>`;
+  // the controller's name follows what's being read (a gamepad shows up at its first button press)
+  const showController = () => {
+    const nm = q(".ctlName"), name = pad.source();
+    if (!nm || nm.textContent === name) return;
+    nm.textContent = name;
+    const k = q(".keys"); if (k) k.hidden = name !== "keyboard";
+    if (pad.adapter) q(".gcAdapter")?.remove();
+  };
   const wireController = () => {
     const b = q(".gcAdapter");
-    if (b) b.onclick = async () => { try { await pad.connectAdapter(); toast("GameCube adapter connected"); } catch (e) { if (e?.name !== "NotFoundError") toast(e.message || String(e), 6000); } };
+    if (b) b.onclick = async () => { try { await pad.connectAdapter(); toast("GameCube adapter connected"); b.remove(); } catch (e) { if (e?.name !== "NotFoundError") toast(e.message || String(e), 6000); } };
   };
   const ghosts = () => (args.ghost ? [{ url: `${args.ghost}?only=${c.s.me.port}`, label: "@", color: ME_COL }] : []);
-  const title = () => (args.practice ? `Practice: ${esc(args.target)}` : "Try it yourself");
-  const stopSession = (id) => fetch(`/api/live/${id}/stop`, { method: "POST" }).catch(() => {});
+  const title = () => (args.punish ? `Practice: ${esc(args.punish.name)} at ${fmtTimeTenth(args.punish.at)}` : args.practice ? `Practice: ${esc(args.target)}` : "Try it yourself");
+  const stopSession = (id) => { liveOpen.delete(id); return fetch(`/api/live/${id}/stop`, { method: "POST" }).catch(() => {}); };
   const speedButtons = (j) => {
-    const speeds = LIVE_SPEEDS.filter(([v]) => v <= j.max_speed + 1e-6 && (!args.practice || v >= 0.5));
-    if (!speeds.length) speeds.push([j.max_speed, `${Math.round(j.max_speed * 100)}%`]);
-    if (!speeds.some(([v]) => v === speed)) speed = speeds[0][0];
+    const speeds = liveSpeeds(j.max_speed ?? 1, args.practice);
+    speed = pickSpeed(speeds, want);
     return `<div class="speeds"><span class="faint">Speed</span>${speeds.map(([v, n]) => `<button class="btn tiny ${v === speed ? "on" : ""}" data-sp="${v}">${n}</button>`).join("")}</div>`;
   };
   const wireSpeeds = () => c.panel().querySelectorAll("[data-sp]").forEach((b) => (b.onclick = () => {
-    speed = +b.dataset.sp; c.panel().querySelectorAll("[data-sp]").forEach((x) => x.classList.toggle("on", x === b));
+    speed = want = +b.dataset.sp; c.panel().querySelectorAll("[data-sp]").forEach((x) => x.classList.toggle("on", x === b));
   }));
   // keys while this has the page: Esc stops; between practice reps, Space pauses and Enter goes on
   const onKey = (e) => {
@@ -810,24 +962,38 @@ function makeLive(c) {
   };
 
   // a session at this moment, ready to start (null: ended meanwhile)
-  async function prepare(lead, stale) {
+  async function prepare(lead, stale, body = null) {
     const a = args;
-    let j = await api("/api/live", a.lab ? { game: c.id, lab: a.lab } : { game: c.id, frame: a.frame, lead, follow: a.follow });
+    let j = await api("/api/live", body || (a.lab ? { game: c.id, lab: a.lab } : { game: c.id, frame: a.frame, lead, follow: a.follow }));
+    liveOpen.add(j.id);
     while (j.state === "preparing" && !stale()) { await sleep(150); j = await api(`/api/live/${j.id}`); }
     if (stale()) { stopSession(j.id); return null; }    // ended meanwhile: end() didn't know this session
+    if (j.state !== "ready") liveOpen.delete(j.id);
     if (j.state === "error") throw new Error(j.error);
+    if (j.state !== "ready") throw new Error("That attempt was stopped (another one was started). Start it again.");
+    liveMax = j.max_speed ?? liveMax;
     return j;
   }
+  // Start: the button, Enter (even a quick tap), or Start on the controller
+  const waitStart = (stale, wire = () => {}) => new Promise((res) => {
+    const enter = (e) => { if (e.key === "Enter") { e.preventDefault(); done(); } };
+    const done = () => { window.removeEventListener("keydown", enter, true); res(); };
+    window.addEventListener("keydown", enter, true);
+    wire(done);
+    const wait = () => { if (!on || stale()) return done(); showController(); if (pad.read().buttons.includes("start")) done(); else requestAnimationFrame(wait); };
+    requestAnimationFrame(wait);
+  });
 
   let gen = 0;     // bumped by end()/stop(): a start() still waiting on the server sees it and stops
-  async function start(a) {
+  async function start(a, go = false) {
     if (on) return;
     const mine = ++gen, stale = () => mine !== gen;
     args = a; again = null; reps = a.practice ? [] : null; paused = false;
-    you = a.lab ? null : c.youScore(a);
+    you = a.lab || a.punish ? null : c.youScore(a);
     c.send({ type: "pause" });
-    on = true; pad.start(); c.busy(true);
+    on = true; pad.start(); pad.resumeAdapter(); c.busy(true);
     window.addEventListener("keydown", onKey, true);
+    if (a.punish) return punish(a, stale, go);
     panel(`<h3>${title()}</h3><div class="dim">Getting the moment ready…</div>${controllerLine()}
       <div class="row2"><button class="btn liveCancel">Cancel <kbd>Esc</kbd></button></div>`);
     q(".liveCancel").onclick = () => end(true);
@@ -848,31 +1014,121 @@ function makeLive(c) {
         <button class="btn liveCancel">Cancel <kbd>Esc</kbd></button>`);
       wireController(); wireSpeeds();
       q(".liveCancel").onclick = () => end(true);
-      await new Promise((res) => {
-        // Start: the button, Enter (even a quick tap), or Start on the controller
-        const enter = (e) => { if (e.key === "Enter") { e.preventDefault(); done(); } };
-        const done = () => { window.removeEventListener("keydown", enter, true); res(); };
-        window.addEventListener("keydown", enter, true);
-        q(".liveGo").onclick = done;
-        const wait = () => { if (!on || stale()) return done(); if (pad.read().buttons.includes("start")) done(); else requestAnimationFrame(wait); };
-        requestAnimationFrame(wait);
-      });
+      await waitStart(stale, (done) => { q(".liveGo").onclick = done; });
       if (!on || stale()) return;
       if (a.practice) await practice(j, stale);
       else { const st = await play(j); if (st && !stale()) result(st); }
     } catch (e) { if (stale()) return; toast(e.message || String(e), 6000); end(true); }
   }
 
+  // ── punish practice ──
+  // the choices (what the opponent does), then Start; `go`: straight to a rep with the choices as they are (Again)
+  async function punish(a, stale, go) {
+    let note = "";
+    try {
+      for (;;) {
+        if (!go) {
+          await waitStart(stale, (done) => {
+            const p = a.punish, away = ["left", "right"].find((v) => sideNote(v, p.dx) === "away from you");
+            const group = (k, list) => `<div class="choice" data-k="${k}">${list.map(([v, n]) => `<button class="btn tiny ${PUNISH[k] === v ? "on" : ""}" data-v="${v}">${n}</button>`).join("")}</div>`;
+            const draw = () => {
+              panel(`<h3>${title()}</h3>
+                <div class="lead2">Your <b>${esc(p.name)}</b> on them at ${Math.round(p.pct)}%, again. The hit plays as it happened, then it's your turn. Choose what they do.${away ? ` <span class="punSide">${away === "right" ? "Right" : "Left"} is away from you.</span>` : ""}</div>
+                ${note ? `<div class="warnline punNote" style="margin:0">${esc(note)}</div>` : ""}
+                <div class="chlabel">Their DI</div>${group("di", DI_CHOICES)}
+                <div class="chlabel">On the floor</div>${group("floor", FLOOR_CHOICES)}
+                ${PUNISH.floor === "miss" ? `<div class="chlabel">Then they get up</div>${group("getup", GETUP_CHOICES)}` : ""}
+                ${PUNISH.floor === "surprise" ? `<div class="faint">One of the four floor options, picked at random each rep. You're told which when the rep ends.</div>` : ""}
+                ${controllerLine()}
+                ${liveMax != null ? speedButtons({ max_speed: liveMax }) : ""}
+                <button class="btn primary big liveGo">Start <kbd style="color:#06222c;border-color:#0a5b73">Enter</kbd></button>
+                <div class="row2"><button class="btn liveMaster" ${PUNISH.floor === "surprise" ? `disabled title="Choose one floor option to see the master against it"` : `title="The master plays from this hit 16 times against the option chosen above"`}>See what the master does</button>
+                <button class="btn liveCancel">Cancel <kbd>Esc</kbd></button></div>`);
+              wireController(); wireSpeeds();
+              q(".liveCancel").onclick = () => end(true);
+              q(".liveGo").onclick = done;
+              q(".liveMaster").onclick = async (e) => {
+                e.currentTarget.disabled = true;
+                // (a refusal comes back here, with this panel still up; otherwise the tries take the panel)
+                try { await c.master(a, defendBody(p.start, PUNISH)); }
+                catch (err) { if (stale() || !on) return; if (err.status === 400) { note = err.message; draw(); } else { toast(err.message || String(err), 6000); draw(); } }
+              };
+              c.panel().querySelectorAll(".choice [data-v]").forEach((b) => (b.onclick = () => {
+                PUNISH[b.parentElement.dataset.k] = b.dataset.v; note = "";
+                localStorage.setItem("punishChoice", JSON.stringify(PUNISH));
+                draw();
+              }));
+            };
+            draw();
+          });
+          if (!on || stale()) return;
+        }
+        go = false; note = "";
+        panel(`<h3>${title()}</h3><div class="dim">Getting the hit ready…</div>${controllerLine()}
+          <div class="row2"><button class="btn liveCancel">Cancel <kbd>Esc</kbd></button></div>`);
+        q(".liveCancel").onclick = () => end(true);
+        wireController();
+        // what this rep's opponent does. Surprise me: a floor option at random; one the server says
+        // can't happen at this hit is not tried again, and with none left the bot decides
+        const ch = { ...PUNISH }, bad = (a.refused[ch.di] ||= []);
+        const ask = (pick) => prepare(60, stale, { game: c.id, frame: a.frame, defend: defendBody(a.punish.start, ch, pick) });
+        let j = null, pick = null;
+        try {
+          if (ch.floor !== "surprise") j = await ask(null);
+          else for (pick of [...surpriseOrder(bad), null]) {
+            try { j = await ask(pick); break; } catch (e) { if (e.status !== 400 || pick == null || stale()) throw e; bad.push(pick); }
+          }
+        } catch (e) {
+          if (stale()) return;
+          if (e.status !== 400) throw e;
+          if (SURPRISE.includes(ch.floor) && !bad.includes(ch.floor)) bad.push(ch.floor);
+          note = e.message;       // the server's sentence: this can't happen at this hit. Back to the choices.
+          continue;
+        }
+        if (!j || stale()) return;
+        a.choice = ch; a.pick = pick;
+        const st = await play(j);
+        if (st && !stale()) punishResult(st);
+        return;
+      }
+    } catch (e) { if (stale()) return; toast(e.message || String(e), 6000); end(true); }
+  }
+  function punishResult(st) {
+    letGo();
+    const a = args, o = punishOutcome(st.result, st.defend, a.choice, a.pick);
+    panel(`<h3>${title()}</h3>
+      <div class="repnow ${o.hit ? "hit" : ""} punHead">${esc(o.head)}</div>
+      <div class="punDealt">${esc(o.dealt)}</div>
+      <div class="faint punThey">${o.they.map(esc).join(" ")}</div>
+      ${speedButtons(st)}
+      <div class="row2"><button class="btn primary liveAgain">Again <kbd style="color:#06222c;border-color:#0a5b73">R</kbd></button>
+      <button class="btn liveChange">Change what they do</button>
+      <button class="btn liveMaster" title="The master plays from this hit 16 times against what they did this rep">See what the master does</button>
+      <button class="btn liveWatch">Watch it</button>
+      <a class="btn" href="/api/live/${st.id}/attempt.slp" download="punish_${a.punish.start}.slp">Save .slp</a>
+      <button class="btn liveDone">Done <kbd>Esc</kbd></button></div>`);
+    wireSpeeds();
+    again = () => { again = null; start(a, true); };
+    q(".liveAgain").onclick = again;
+    q(".liveChange").onclick = () => { again = null; start(a); };
+    // (against this rep's option: Surprise me's pick, now that it's been told)
+    q(".liveMaster").onclick = (e) => { e.currentTarget.disabled = true; c.master(a, defendBody(a.punish.start, a.choice, a.pick)).catch((err) => { toast(err.message || String(err), 6000); if (q(".liveMaster")) q(".liveMaster").disabled = false; }); };
+    q(".liveWatch").onclick = () => watchAttempt({ ...st, moment: Math.min(st.moment, a.punish.start) });
+    q(".liveDone").onclick = () => end(false);
+  }
+
   // one attempt, from its lead-in to its end; resolves with its final status (null: stopped)
   function play(j) {
     return new Promise((resolve, reject) => {
       sess = j; playing = j;
+      speed = pickSpeed(liveSpeeds(j.max_speed ?? 1, args.practice), want);
       const n = reps ? reps.length + 1 : 0;
       panel(`${reps ? `<div class="rephead"><b>${title()}</b><span class="faint">rep ${n}${reps.length ? ` · ${reps.filter((r) => r.landed).length} of ${reps.length} landed it` : ""}</span></div>` : ""}
         <div class="bigmsg liveMsg">${j.start < j.moment ? readyMsg(j.moment - j.start) : "Your turn!"}</div><div class="bar thin"><i class="liveBar"></i></div>${controllerLine()}
         <div class="row2"><button class="btn liveStop">${reps ? "Stop practicing" : "Stop"} <kbd>Esc</kbd></button></div>`);
       q(".liveStop").onclick = () => stop();
-      const finish = () => { src?.close(); src = null; playing = null; c.iframe.style.pointerEvents = ""; };
+      const finish = () => { src?.close(); src = null; playing = null; liveOpen.delete(j.id); c.iframe.style.pointerEvents = ""; };
+      onFailed = (why) => { finish(); reject(new Error(`The game view couldn't load the attempt: ${why}`)); };
       // the replay up to the start, then the frames as they're played
       onLoaded = async () => {
         if (sess !== j || !on) return resolve(null);
@@ -901,7 +1157,7 @@ function makeLive(c) {
           if (!on || playing !== j) return;
           const p = pad.read(), t = performance.now();
           p.buttons.forEach((b) => held.add(b));
-          const nm = q(".ctlName"); if (nm) nm.textContent = pad.source();
+          showController();
           if (!inflight && (!samePad(p, last) || held.size > p.buttons.length || t - lastT > 100)) {
             const out = { ...p, buttons: [...new Set([...p.buttons, ...held])] };
             held = new Set();
@@ -929,8 +1185,8 @@ function makeLive(c) {
       reps.push({ id: st.id, moment: st.moment, end: st.end, move: r.move, label: r.label,
                   score: r.expected ?? r.realized, landed: r.move != null && r.move === args.target });
       const next = prepare(REP_LEAD, stale);
-      // stopped while it got ready: it's nobody's
-      next.then((nj) => { if (nj && stale()) stopSession(nj.id); }, () => {});
+      // stopped before it was played: it's nobody's (left ready, it would keep the server's other work waiting)
+      const drop = () => { next.then((nj) => { if (nj) stopSession(nj.id); }, () => {}); };
       skip = false;
       const t0 = performance.now();
       between(st);
@@ -939,10 +1195,10 @@ function makeLive(c) {
         if (m) m.textContent = paused ? "Paused" : `Next rep in ${Math.max(0, (REP_PAUSE - (performance.now() - t0)) / 1000).toFixed(1)} s`;
         await sleep(100);
       }
-      if (stale()) return;
+      if (stale()) return drop();
       { const m = q(".repNext"); if (m) m.textContent = "Getting the next rep ready…"; }
       try { j = await next; } catch (e) { if (stale()) return; throw e; }
-      if (!j || stale()) return;
+      if (!j || stale()) return drop();
     }
   }
   function setPaused(p) {
@@ -955,35 +1211,24 @@ function makeLive(c) {
   // the same discipline as the rest of the app (one outcome has ±8 of luck in it; nothing is called
   // better or worse inside that)
   function tally() {
-    const n = reps.length, hit = reps.filter((r) => r.landed).length;
-    const v = reps.map((r) => r.score).filter((x) => x != null);
-    if (!v.length) return "";
-    const mean = (a) => a.reduce((x, y) => x + y, 0) / a.length;
-    const m = mean(v), sd = v.length > 1 ? Math.sqrt(v.reduce((x, y) => x + (y - m) ** 2, 0) / (v.length - 1)) : null;
-    const se = sd != null ? sd / Math.sqrt(v.length) : null;
-    const parts = [`average <b>${sgn0(m)}</b>${se != null && v.length >= 3 ? ` <span class="faint">±${se.toFixed(0)}</span>` : ""}`];
-    if (you != null) parts.push(`<b>${sgn0(m - you)}</b> vs what you did in the game`);
-    if (args.master != null) parts.push(`<b>${sgn0(m - args.master)}</b> vs the master's tries`);
+    const t = tallyStats(reps, you, args.master, args.masterSe);
+    if (t.mean == null) return "";
+    const parts = [`average <b>${sgn0(t.mean)}</b>${t.se != null ? ` <span class="faint">±${t.se.toFixed(0)}</span>` : ""}`];
+    if (t.vsYou != null) parts.push(`<b>${sgn0(t.vsYou)}</b> vs what you did in the game`);
+    if (t.vsMaster != null) parts.push(`<b>${sgn0(t.vsMaster)}</b> vs the master's tries`);
     let verdict;
-    if (v.length < 3) verdict = "One rep has about ±8 of luck in it; the average means more after a few.";
+    if (t.se == null) verdict = "One rep has about ±8 of luck in it; the average means more after a few.";
     else {
       const calls = [];
-      if (you != null) {
-        const g = m - you;
-        calls.push(Math.abs(g) >= Math.max(8, 2 * se) ? `about ${sgn0(g)} ${g > 0 ? "better" : "worse"} than what you did in the game`
-          : "within luck of what you did in the game");
-      }
-      if (args.master != null && args.masterSe != null) {
-        const g = m - args.master;
-        calls.push(Math.abs(g) > 2 * Math.hypot(se, args.masterSe) ? `${g > 0 ? "ahead of" : "behind"} the master's tries by about ${Math.abs(Math.round(g))}`
-          : "within luck of the master's tries");
-      }
+      if (t.callYou) calls.push(t.callYou === "luck" ? "within luck of what you did in the game"
+        : `about ${sgn0(t.vsYou)} ${t.callYou === "above" ? "better" : "worse"} than what you did in the game`);
+      if (t.callMaster) calls.push(t.callMaster === "luck" ? "within luck of the master's tries"
+        : `${t.callMaster === "above" ? "ahead of" : "behind"} the master's tries by about ${Math.abs(Math.round(t.vsMaster))}`);
       verdict = calls.length ? `So far: ${calls.join("; ")}. Gaps under 8, or under twice the ±, are luck.` : "";
     }
-    const yes = reps.filter((r) => r.landed && r.score != null), no = reps.filter((r) => !r.landed && r.score != null);
-    const split = yes.length >= 2 && no.length >= 2
-      ? `<div class="faint">When you landed it: ${sgn0(mean(yes.map((r) => r.score)))} over ${yes.length} reps · other moves: ${sgn0(mean(no.map((r) => r.score)))} over ${no.length}.</div>` : "";
-    return `<div class="tally"><div><b>${hit} of ${n}</b> landed it (${esc(args.target)})</div><div>${parts.join(" · ")}</div>
+    const split = t.split
+      ? `<div class="faint">When you landed it: ${sgn0(t.split.yes)} over ${t.split.nYes} reps · other moves: ${sgn0(t.split.no)} over ${t.split.nNo}.</div>` : "";
+    return `<div class="tally"><div><b>${t.hit} of ${t.n}</b> landed it (${esc(args.target)})</div><div>${parts.join(" · ")}</div>
       ${verdict ? `<div class="faint">${verdict}</div>` : ""}${split}</div>`;
   }
   const repLine = (r, i) => `<div class="repline"><span class="faint">${i + 1}</span><span class="${r.landed ? "hit" : "miss"}">${r.landed ? "✓" : "✗"}</span><span class="lbl">${esc(r.label || "wait")}</span><b>${r.score == null ? "" : sgn0(r.score)}</b></div>`;
@@ -1011,7 +1256,7 @@ function makeLive(c) {
     if (!reps || !reps.length) return end(true);
     gen++;
     if (playing) stopSession(playing.id);
-    src?.close(); src = null; playing = null; onLoaded = null;
+    src?.close(); src = null; playing = null; onLoaded = onFailed = null;
     letGo();
     const a = args, lastRep = reps[reps.length - 1];
     panel(`<h3>${title()}</h3>
@@ -1029,6 +1274,7 @@ function makeLive(c) {
   }
 
   function watchAttempt(st) {
+    onFailed = null;
     onLoaded = () => { c.send({ type: "ghosts", ghosts: ghosts() }); c.watch(st); };
     c.send({ type: "load", url: `/api/live/${st.id}/attempt.slp`, name: "attempt.slp", frame: st.moment - 20 });
   }
@@ -1069,16 +1315,19 @@ function makeLive(c) {
     src?.close(); src = null;
     const was = args;
     letGo();
-    again = null; onLoaded = null; sess = null; playing = null; reps = null;
+    again = null; onLoaded = onFailed = null; sess = null; playing = null; reps = null;
     c.back(was);
   }
+
 
   return {
     start, end, frame: () => frame(),
     on: () => on,
     open: () => on || !!again,     // the panel is this one's: a session under way, or its result
     again: () => { if (!again) return false; again(); return true; },
-    loaded: () => { if (onLoaded) { const f = onLoaded; onLoaded = null; f(); } },
+    loaded: () => { onFailed = null; if (onLoaded) { const f = onLoaded; onLoaded = null; f(); } },
+    // the viewer couldn't load a replay: true when it was this one's (the attempt ends with the reason)
+    failed: (why) => { if (!onFailed) return false; const f = onFailed; onFailed = onLoaded = null; f(why); return true; },
   };
 
   function frame() {
@@ -1153,7 +1402,7 @@ async function lab(id, f0, gen) {
   const g = await api(`/api/game/${id}`);
   if (routeStale(gen)) return;
   const s = g.summary;
-  if (s.unsupported) { view.innerHTML = `<div class="setup"><h1>Can't use this game in the Lab</h1><p class="lead">${esc(s.unsupported)}</p></div>`; return; }
+  if (s.unsupported || s.sim_note) { view.innerHTML = `<div class="setup"><h1>Can't use this game in the Lab</h1><p class="lead">${esc(s.unsupported || s.sim_note)}</p><a class="btn" href="#/">Back to your games</a></div>`; return; }
   const st = await api(`/api/game/${id}/state?f=${f0 ?? g.points[0]?.frame ?? 600}`);
   if (routeStale(gen)) return;
   const at = st.frame;
@@ -1276,25 +1525,32 @@ async function lab(id, f0, gen) {
 
   // viewer
   const iframe = $("#player");
-  const viewer = viewerSender(iframe), send = viewer.send;
+  const viewer = viewerSender(iframe, () => { if (!labAlive) return; send({ type: "ghostAlpha", alpha: GHOST_ALPHA }); live.loaded(); if (afterLoad) { const f = afterLoad; afterLoad = null; f(); } },
+    (why) => { afterLoad = null; if (labAlive && !live.failed(why)) toast(`The game view couldn't load that replay: ${why}`, 6000); });
+  const send = viewer.send;
   let cur = at, running = false, result = null, focus = 0;
+  // the viewer's answers to the frame buttons: one to an earlier press isn't where the page is (logic.js seekEcho)
+  const echo = seekEcho((m) => { if (!labAlive) return; cur = m.frame; running = m.running; tickLab(); live.frame(); });
   let labAlive = true, job = false, afterLoad = null;   // job: a play-out is under way; afterLoad: run when the viewer has the try
   const onMsg = (e) => {
     if (e.source !== iframe.contentWindow) return;
     const m = e.data || {};
-    if (m.type === "frame") { cur = m.frame; running = m.running; tickLab(); live.frame(); }
-    else if (m.type === "loaded") { if (!viewer.loaded()) return; send({ type: "ghostAlpha", alpha: GHOST_ALPHA }); live.loaded(); if (afterLoad) { const f = afterLoad; afterLoad = null; f(); } }
+    if (m.type === "frame") { if (!echo.takes(m)) { running = false; tickLab(); return; } cur = m.frame; running = m.running; tickLab(); live.frame(); }
+    else if (m.type === "loaded") viewer.loaded(m.url);
+    else if (m.type === "error") viewer.failed(m);
   };
   window.addEventListener("message", onMsg);
-  iframe.addEventListener("load", () => feedViewer(iframe, send, `/api/game/${id}/replay.slp`, s.file, at));
+  iframe.addEventListener("load", () => feedViewer(iframe, viewer, `/api/game/${id}/replay.slp`, s.file, at));
   function tickLab() {
     $("#clock").innerHTML = result ? `<b>${((cur - result.frame) / 60).toFixed(2)} s</b> <span class="faint">into try ${focus + 1}</span>` : `<span class="faint">your game at ${fmtTimeFine(cur)}</span>`;
     $("#play").textContent = running ? "❚❚" : "▶";
     $("#cont").disabled = job || live.open() || !result || cur <= result.frame || running;
   }
   $("#play").onclick = () => send({ type: "toggle" });
-  $("#back1").onclick = () => { send({ type: "pause" }); send({ type: "seek", frame: cur - 1 }); };
-  $("#fwd1").onclick = () => { send({ type: "pause" }); send({ type: "seek", frame: cur + 1 }); };
+  // (the page counts each press itself: the viewer's word on where it is comes a moment later)
+  const stepLab = (d) => { send({ type: "pause" }); cur += d; echo.sent(cur); send({ type: "seek", frame: cur }); tickLab(); };
+  $("#back1").onclick = () => stepLab(-1);
+  $("#fwd1").onclick = () => stepLab(1);
 
   async function playOut(from) {
     if (job) return;
@@ -1361,7 +1617,7 @@ async function lab(id, f0, gen) {
     if (e.code === "Space") { e.preventDefault(); send({ type: "toggle" }); }
   };
   window.addEventListener("keydown", onKey);
-  cleanup = () => { labAlive = false; live.end(true); window.removeEventListener("message", onMsg); window.removeEventListener("keydown", onKey); };
+  cleanup = () => { labAlive = false; echo.stop(); live.end(true); window.removeEventListener("message", onMsg); window.removeEventListener("keydown", onKey); };
   tickLab();
 }
 

@@ -7,7 +7,7 @@ per second (or slower, for practice). Each frame's Slippi events go to the page,
 them to the replay its viewer shows. At the end the attempt is scored like the master's tries
 (what happened over the decision's stretch, plus the value model after it) and saved as a .slp.
 """
-import os, queue, struct, threading, time
+import os, queue, struct, threading, time, uuid
 from pathlib import Path
 
 import numpy as np
@@ -39,17 +39,26 @@ def json_from_pad(p):
                 buttons=[n for n, b in BUTTONS.items() if p.button & b])
 
 
+class _Stopped(Exception):
+    """stop() arrived while the attempt was getting ready."""
+
+
 class LiveSession:
     """One attempt. prepare() replays to the lead-in's start; run() plays it live."""
 
     def __init__(self, cpu, slp, me, opp, moment, stretch, bot_dir, me_dir, value, iso=None, lead=60,
-                 after=180, out_dir=None, ghost=None, script=None, place=None):
+                 after=180, out_dir=None, ghost=None, script=None, place=None, defend=None):
         """cpu: a branch.Brancher on the CPU (models). me/opp: (port, libmelee char). moment: the game
         frame the player takes over at; the attempt runs `after` frames past the stretch.
         value: drill/value.Value or None. script: {port: slp} feed these recorded inputs
         instead of the player/bot (tests). place: (at, {port: (x, y, facing, percent)}, {port: state})
         the lab: after frame `at` the fighters are put there and settle into their states
-        (branch.settle_wire); the attempt starts there, with no run-up."""
+        (branch.settle_wire); the attempt starts there, with no run-up.
+        defend: dict(start, di, tech, getup, press_at, land) punish practice: after frame `start`
+        (a hit by the player, at or before the moment) the opponent follows a defender.Script, a
+        chosen DI and floor option, and the bot takes over when the script is done. Between
+        `start` and the moment the player's side still plays as recorded (the rest of the move
+        that hit)."""
         self.cpu, self.slp, self.iso = cpu, str(slp), iso
         self.me, self.opp = me, opp
         self.moment, self.stretch, self.lead, self.after = int(moment), int(stretch), int(lead), int(after)
@@ -58,13 +67,19 @@ class LiveSession:
         self.bot_dir, self.me_dir, self.value = bot_dir, me_dir, value
         self.out_dir = Path(out_dir) if out_dir else None
         self.ghost, self.script, self.place = ghost, script or {}, place
+        self.defend, self.dscript = defend, None
+        if defend:
+            self.start = min(self.start, int(defend["start"]) - 20)    # the lead-in shows the hit
         if place:
             self.start = int(place[0])
+        self.id = uuid.uuid4().hex[:12]   # (serve.py gives it its own)
         self.state, self.error, self.result = "preparing", None, None
         self.pad = None              # the player's latest pad (pad_from_json), None = neutral
         self.latch = 0               # buttons pressed since the last frame took the pad (a quick tap still counts)
         self.speed = 1.0
         self.listeners = []          # queues of ("f", bytes) / ("s", dict) for the page's streams
+        self._sent = []              # the frames streamed so far, for a stream that opens after they went
+        self._emit_lock = threading.Lock()
         self.timing = dict(late=0, ticks=0, max_ms=0.0, bot_ms=[])
         self._stop = threading.Event()
         self._go = threading.Event()
@@ -72,23 +87,35 @@ class LiveSession:
 
     # ── page side ──
     def listen(self):
+        """A queue of this session's events. The page asks to start as it opens its stream, so the
+        first frames can go out before the stream is listening: a new listener is first given every
+        frame streamed so far (a hole in the frames stops the game view)."""
         q = queue.Queue()
-        self.listeners.append(q)
-        q.put(("s", self.status()))
+        with self._emit_lock:
+            for chunk in self._sent:
+                q.put(("f", chunk))
+            q.put(("s", self.status()))
+            self.listeners.append(q)
         return q
 
     def _emit(self, kind, data):
-        for q in list(self.listeners):
-            q.put((kind, data))
+        with self._emit_lock:
+            if kind == "f":
+                self._sent.append(data)
+            for q in list(self.listeners):
+                q.put((kind, data))
 
     def status(self):
         return dict(state=self.state, error=self.error, result=self.result, start=self.start,
                     moment=self.moment, end=self.end, speed=self.speed, sizes=getattr(self, "sizes", None),
                     bot=Path(self.bot_dir).name if self.bot_dir else None, bot_policy=str(self.bot_dir),
+                    defend=dict(self.defend, over=self.dscript.why) if self.defend and self.dscript else self.defend,
                     max_speed=getattr(self, "max_speed", 1.0), unsettled=getattr(self, "unsettled", []))
 
     def _set(self, state, **kw):
         self.state = state
+        if state == "ready":
+            self.ready_at = time.time()
         for k, v in kw.items():
             setattr(self, k, v)
         self._emit("s", self.status())
@@ -115,15 +142,21 @@ class LiveSession:
         from rlvr.sim.melee_sim import MeleeSim, Pad
         from sim_play import template_players
         from tools.sim_env_check import recorded
-        from tools.sim_replay_check import slp_events
+        from tools.sim_replay_check import physics_diff
+        from seeds import Seeds, lost_sync, open_sim
         try:
             players = template_players(self.slp)
             builds = dict(zip([p for p, _ in players], (build_frame, build_frame_p2)))
-            self.pre, _ = recorded(self.slp)
-            seed = {struct.unpack(">i", p[:4])[0]: struct.unpack(">I", p[4:8])[0]
-                    for c, p in slp_events(self.slp) if c == 0x3A}
+            self.pre, post = recorded(self.slp)
+            seeds = Seeds.of(self.slp)
             self.scripts = {port: recorded(s)[0] for port, s in self.script.items()}
             self.Pad, self.pad_from_pre, self.prev_from = Pad, pad_from_pre, prev_from_controller
+            if self.defend:
+                from defender import Script, View
+                d = self.defend
+                self.View = View
+                self.dscript = Script(Pad, di=d.get("di") or "none", tech=d.get("tech") or "miss", getup=d.get("getup"),
+                                      press_at=d.get("press_at"), land=d.get("land"), di_only=bool(d.get("di_only")))
             # the two sides' models: the bot decides; the player's own model only keeps a window of
             # frames, for the value model's read at the end of the stretch
             self.sides = {}
@@ -144,7 +177,8 @@ class LiveSession:
             p90 = sorted(ts[2:])[int(0.9 * (len(ts) - 2))]
             self.bot_ms = round(1000 * p90, 1)
             self.max_speed = 1.0 if p90 < 0.0125 else round(max(0.25, 0.0125 / p90), 2)
-            self.sim = MeleeSim(self.slp, seed=seed[min(seed)], rng="online", **({"iso": self.iso} if self.iso else {}))
+            # every frame runs on the seed the recording holds for it (seeds.py)
+            self.sim, self.seed_of = open_sim(self.slp, seeds, iso=self.iso)
             self.parser = SlippiParser(self.slp)
             self.writer = SlpWriter(self.slp)
             self.sizes = {int(k): int(v) for k, v in self.writer.sizes.items()}
@@ -153,16 +187,24 @@ class LiveSession:
             self.rec = rec
             T = max(s["pol"].T for s in self.sides.values())
             fr = self.sim.reset(initial_pads=[pad_from_pre(self.pre[(-123, q, 0)]) if (-123, q, 0) in self.pre else Pad()
-                                              for q in range(4)])
+                                              for q in range(4)], seed=self.seed_of(-123))
+            differs, seen = None, None
             while fr is not None and fr.index < self.start:
                 if self._stop.is_set():
-                    raise RuntimeError("stopped")
+                    raise _Stopped()
+                seen = fr.index
+                if differs is None:
+                    for key, got in fr.post.items():
+                        want = post.get((fr.index,) + key)
+                        if want is not None and want[7:0x21] != got[7:0x21] and physics_diff(want, got):
+                            differs = fr.index
+                            break
                 self.writer.add(fr)
                 if fr.index > self.start - T - 1 and not self.place:
                     self._push(self.parser.parse(fr))
-                fr = self.sim.step(rec(fr.index + 1))
+                fr = self.sim.step(rec(fr.index + 1), self.seed_of(fr.index + 1))
             if fr is None or fr.index != self.start:
-                raise RuntimeError("The simulator lost sync with this replay before this moment.")
+                raise RuntimeError(lost_sync(self.start, seen if fr is None else None, differs))
             if self.place:
                 # the lab: put the fighters there; the models' history starts over after it
                 from branch import SETTLE_MAX, is_settled, settle_wire
@@ -171,12 +213,13 @@ class LiveSession:
                 for sd in self.sides.values():
                     sd["pol"].reset([0])
                 self.writer.add(fr)
-                fr = self.sim.place({int(q): v for q, v in places.items()}, settle_wire(None, settle))
+                fr = self.sim.place({int(q): v for q, v in places.items()}, settle_wire(None, settle),
+                                    self.seed_of(fr.index + 1))
                 n = 0
                 while fr is not None and not is_settled(fr, settle) and n < SETTLE_MAX:
                     self.writer.add(fr)
                     self._push(self.parser.parse(fr))
-                    fr = self.sim.step(settle_wire(fr, settle))
+                    fr = self.sim.step(settle_wire(fr, settle), self.seed_of(fr.index + 1))
                     n += 1
                 if fr is None:
                     raise RuntimeError("The simulator stopped while setting up the moment.")
@@ -186,6 +229,9 @@ class LiveSession:
             self.cur = fr
             self.prefix = self._slp_bytes()
             self._set("ready")
+        except _Stopped:            # replaced by a newer attempt, or the panel was closed, while getting ready
+            self._close_sim()
+            self._set("stopped")
         except Exception as e:
             self._close_sim()
             self._set("error", error=str(e)[:300])
@@ -202,10 +248,16 @@ class LiveSession:
                 b[:, -1] = torch.as_tensor(v[0]).to(b.dtype)
 
     def _slp_bytes(self):
-        """The replay so far, without a Game End (it goes on live), with the metadata the viewer reads."""
+        """The replay so far, without a Game End (it goes on live), with the metadata the viewer reads.
+        No two attempts' bytes are the same, also at the same moment with the same lead-in (the start
+        time and the session id differ): the viewer keeps parsed replays by a hash of their bytes and
+        appends the live frames to the one it kept, so an identical file was taken for the previous
+        attempt, never reported as loaded, and already held that attempt's frames."""
+        import datetime as _dt
         raw = bytes(self.writer.raw)
         md = b""
-        for k, v in (("startAt", "2026-01-01T00:00:00Z"), ("lastFrame", int(self.cur.index) - 1), ("playedOn", "mimic-coach")):
+        for k, v in (("startAt", _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
+                     ("lastFrame", int(self.cur.index) - 1), ("playedOn", "mimic-coach"), ("session", str(self.id))):
             kb = k.encode()
             md += b"U" + bytes([len(kb)]) + kb + (b"l" + struct.pack(">i", v) if isinstance(v, int)
                                                   else b"SU" + bytes([len(v)]) + v.encode())
@@ -216,6 +268,8 @@ class LiveSession:
         import torch
         from branch import ctrl_indices
         from rlvr.sim.batch import pads_from_indices
+        if self.state != "ready":      # prepare() was stopped
+            return
         try:
             if not self._go.wait(timeout=600) or self._stop.is_set():   # cancelled, or never started
                 self._set("stopped")
@@ -227,6 +281,7 @@ class LiveSession:
             period = 1.0 / (60.0 * self.speed)
             t_next = time.perf_counter()
             vfeat, written = None, None
+            handed = False      # the opponent's last pad came from the defender script, not the bot
             while self.cur.index < self.end and not self._stop.is_set():
                 f = written = self.cur.index
                 # this frame's events, as the .slp has them, to the page
@@ -238,8 +293,17 @@ class LiveSession:
                     self._push(gs)
                     self.latch = 0
                     wire = bytearray(self.rec(f + 1))
+                    if self.dscript is not None and f >= self.defend["start"]:
+                        wire[8 * op:8 * op + 8] = self.dscript.pad(f, self.View.of(self.cur.post[(op, 0)])).pack()
                 else:
-                    if f == self.moment:
+                    dpad = None
+                    if self.dscript is not None and not self.dscript.done:
+                        dpad = self.dscript.pad(f, self.View.of(self.cur.post[(op, 0)]))
+                        if self.dscript.done:
+                            dpad = None            # the script is over: the bot decides this frame
+                            self._emit("s", self.status())
+                    if dpad is None and (f == self.moment or handed):
+                        handed = False
                         # the bot's previous pad: the one really pressed on this frame
                         cs = gs.players[op + 1].controller_state
                         ctrl = bot["build"](gs, self.prev_from(cs), bot["ctx"])["self_controller"][0].numpy()
@@ -256,7 +320,16 @@ class LiveSession:
                         with torch.no_grad():
                             vfeat = mine["model"].features(mine["pol"].buf)[:, -1].float()
                     wire = bytearray(b"".join(self.Pad().pack() for _ in range(4)))
-                    if op in self.scripts:
+                    if dpad is not None:
+                        # scripted: the bot only keeps its window of frames, as on the player's side
+                        handed = True
+                        wire[8 * op:8 * op + 8] = dpad.pack()
+                        fb = bot["build"](gs, self.prev_from(gs.players[op + 1].controller_state), bot["ctx"])
+                        for k, v in fb.items():
+                            b = bot["pol"].buf[k]
+                            b[:, :-1] = b[:, 1:].clone()
+                            b[:, -1] = torch.as_tensor(v[0]).to(b.dtype)
+                    elif op in self.scripts:
                         wire[8 * op:8 * op + 8] = self.pad_from_pre(self.scripts[op][(f + 1, op, 0)]).pack()
                     else:
                         t = time.perf_counter()
@@ -275,7 +348,7 @@ class LiveSession:
                             p = dataclasses.replace(p, button=p.button | self.latch)
                             self.latch = 0
                     wire[8 * mp:8 * mp + 8] = p.pack()
-                fr = self.sim.step(bytes(wire))
+                fr = self.sim.step(bytes(wire), self.seed_of(f + 1))
                 if fr is None:
                     break
                 self.cur = fr
@@ -354,7 +427,11 @@ class LiveSession:
             from labels import describe
             label = describe(self.me[1], [t[0] for t in trace], [t[1] for t in trace], [t[3] for t in trace])
         bot = sorted(self.timing["bot_ms"])
+        # punish practice reads these: when the opponent was first hit after the moment, and a stock
+        hits = [i for i, (a, b) in enumerate(zip(snaps, snaps[1:])) if b[op][0] > a[op][0]]
         self.result = dict(expected=expected, realized=round(realized, 1), frames=len(snaps),
+                           first_hit=hits[0] + 1 if hits else None, hits=len(hits),
+                           took_stock=any(b[op][1] < a[op][1] for a, b in zip(snaps, snaps[1:])),
                            dealt=round(whole(op), 1), taken=round(whole(mp), 1),
                            complete=len(seg) > self.stretch, slp=str(path) if path else None,
                            label=label, move=label.split(" → ")[0] if label else None,
