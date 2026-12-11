@@ -12,10 +12,38 @@ index d38f7a4..d60ce37 100644
              <For each={renderDatas}>
                {(renderData) => (
 diff --git a/src/embed.tsx b/src/embed.tsx
-index 8cf8e33..206e5e4 100644
+index 8cf8e33..a5f8247 100644
 --- a/src/embed.tsx
 +++ b/src/embed.tsx
-@@ -90,7 +90,9 @@ import { Viewer } from "~/components/viewer/Viewer";
+@@ -20,7 +20,12 @@
+  *                                        load a replay; frame is the game
+  *                                        frame (-123 = first), paused there;
+  *                                        trackUrl its viewer track (the JSON
+- *                                        the simulator writes), if any
++ *                                        the simulator writes), if any.
++ *                                        Answered once, by "loaded" or by
++ *                                        "error"; a load asked for while
++ *                                        another is under way takes its place
++ *                                        (the one replaced gets an "error"
++ *                                        with replaced: true)
+  *   {type: "gameFiles", files}           read the game files from these File
+  *                                        objects (a folder picker's) from now on
+  *   {type: "seek", frame}                jump to a game frame
+@@ -64,7 +69,12 @@
+  *
+  * Messages out (to the parent):
+  *   {type: "frame", frame, running}      whenever the frame changes
+- *   {type: "loaded", frames}             after a replay is ready
++ *   {type: "loaded", frames, url}        after a replay is ready (url: the
++ *                                        load's)
++ *   {type: "error", error, url, replaced?}
++ *                                        a load that did not end in a replay:
++ *                                        why (replaced: a newer load took its
++ *                                        place, and answers for itself)
+  *   {type: "renderer", renderer, reason} which viewer is drawing ("3d" or
+  *                                        "svg") and, when 3D cannot run, why
+  *   {type: "track", state}               the viewer track: "ready",
+@@ -90,9 +100,12 @@ import { Viewer } from "~/components/viewer/Viewer";
  import { fileStore, load } from "~/state/fileStore";
  import { localLibrary } from "~/state/selectionStore";
  import {
@@ -24,8 +52,11 @@ index 8cf8e33..206e5e4 100644
 +  setSpeed,
    setZoom,
    pause,
++  replayRead,
    replayStore,
-@@ -101,7 +103,7 @@ import {
+   setGhosts,
+   setLineArt,
+@@ -101,7 +114,7 @@ import {
  } from "~/state/replayStore";
  import { parseReplay } from "~/parser/parser";
  import { decode } from "@shelacek/ubjson";
@@ -34,16 +65,82 @@ index 8cf8e33..206e5e4 100644
  import { CURVE_MAX, isCrtPreset } from "~/render3d/crt";
  import { Controllers } from "~/components/viewer/Controllers";
  import { isOverlayShow, type OverlayShow } from "~/viewer/controllerInputs";
-@@ -157,6 +159,8 @@ let loading = false;
+@@ -155,27 +168,54 @@ function post(message: object) {
+ // opens a game and seeks straight away - the mixup explorer - lost its seek).
+ let loading = false;
  let seekAfterLoad: number | null = null;
++// Every load is answered: "loaded" when its replay is in the store, "error" when it does not get
++// there (not fetched, not a replay the player reads, replaced by a newer load). `loadsAsked` counts
++// the loads, `reading` is the newest once the store is reading its replay, and `replaced` tells the
++// page that the load under way was replaced.
++let loadsAsked = 0;
++let reading: { id: number; url: string } | null = null;
++let replaced: (() => void) | null = null;
  // the viewer track the page gave for the replay shown (the simulator makes none then)
  let givenTrack: string | null = null;
 +// a live game's event payload sizes (the live message), for its append messages
 +let liveSizes: Record<number, number> | null = null;
  
  async function loadUrl(url: string, name: string, frame?: number, trackUrl?: string | null) {
++  const id = ++loadsAsked;
++  // (the load under way, if any, is replaced: it is told so, and what is left of it is dropped)
++  replaced?.();
++  replaced = () => post({ type: "error", url, error: "replaced by a newer load", replaced: true });
++  reading = null;
    loading = true;
-@@ -271,6 +275,19 @@ window.addEventListener("message", (event) => {
+   seekAfterLoad = null;
+   setTrackUrl(url, trackUrl ?? null);
+   givenTrack = trackUrl ?? null;
+   simForReplay(url, givenTrack);
+   try {
+-    await loadReplay(url, name, frame);
++    await loadReplay(id, url, name, frame);
+   } catch (e) {
+-    loading = false;
+-    throw e;
++    if (id !== loadsAsked) return;
++    loadFailed(url, String((e as Error)?.message ?? e));
+   }
+ }
+ 
+-async function loadReplay(url: string, name: string, frame?: number) {
++/** the newest load did not end in a replay: the page is told why, and the replay before stays */
++function loadFailed(url: string, why: string) {
++  loading = false;
++  seekAfterLoad = null;
++  reading = null;
++  replaced = null;
++  console.warn("Replay viewer: could not load", url + ":", why);
++  post({ type: "error", url, error: why });
++}
++
++async function loadReplay(id: number, url: string, name: string, frame?: number) {
+   mark("replayRequested");
+   diagLoading();
+-  const blob = await (await fetch(url)).blob();
++  const response = await fetch(url);
++  if (!response.ok) throw new Error(`the replay could not be fetched (HTTP ${response.status})`);
++  const blob = await response.blob();
++  if (id !== loadsAsked) return;
+   // (the game's files are asked for now, while the replay is read)
+   void blob.slice(0, 2048).arrayBuffer().then((head) => { if (!LINE_ART) prefetchReplay(head); }).catch(() => {});
+   const start = frame === undefined ? 0 : toIndex(frame);
+@@ -184,9 +224,13 @@ async function loadReplay(url: string, name: string, frame?: number) {
+   if (source() !== url) setSource(null);
+   // a start frame > 0 keeps it paused there (Slippi Lab's own behavior)
+   await load([new File([blob], name)], start === 0 ? 1 : start);
++  if (id !== loadsAsked) return;
+   mark("replayParsed");
+   const stub = fileStore.stubs[0];
+-  if (stub !== undefined) await localLibrary.select(stub);
++  if (stub === undefined) throw new Error("not a replay the player can show (unreadable, or a game it leaves out: a CPU player, a stage it has not got)");
++  // (the store reads it now: replayRead says when it is in, or why not)
++  reading = { id, url };
++  await localLibrary.select(stub);
+   // (once it is in: the 3D viewer finds its viewer track by it)
+   setSource(url);
+ }
+@@ -271,6 +315,19 @@ window.addEventListener("message", (event) => {
      case "hudslots":
        setHudSlotsMode(isHudSlots(m.slots) ? m.slots : "outer");
        break;
@@ -63,41 +160,90 @@ index 8cf8e33..206e5e4 100644
      case "sim":
        // (the player asks for its track again: the replay's source handed over anew)
        simAsked(m.on === true, source(), givenTrack, () => {
+@@ -332,17 +389,26 @@ function Embed() {
+   );
+   // diagnostics (diag.ts): frame times are measured only while it plays
+   createEffect(on(() => replayStore.running, (running) => diagRunning(running)));
++  // (by each read of a replay, not by the store's replayData: the replay shown loaded again is
++  // the same one there, and its load is answered all the same)
+   createEffect(
+     on(
+-      () => replayStore.replayData,
+-      (data) => {
++      replayRead,
++      (read) => {
++        // (a read for a load since replaced is not the one waited for: the newest answers)
++        const mine = reading;
++        if (read.n === 0 || !mine || mine.id !== loadsAsked) return;
++        if (read.error !== undefined) { loadFailed(mine.url, read.error); return; }
++        const data = replayStore.replayData;
+         if (!data) return;
++        reading = null;
++        replaced = null;
+         loading = false;
+         diagLoaded(
+           data.settings.playerSettings.filter((p) => p).map((p) => p!.externalCharacterId),
+           data.settings.stageId ?? null
+         );
+-        post({ type: "loaded", frames: data.frames.length });
++        post({ type: "loaded", frames: data.frames.length, url: mine.url });
+         if (seekAfterLoad !== null) {
+           jump(seekAfterLoad);
+           seekAfterLoad = null;
 diff --git a/src/parser/parser.ts b/src/parser/parser.ts
-index 6ecb2ca..ab63b53 100644
+index 6ecb2ca..2a042f0 100644
 --- a/src/parser/parser.ts
 +++ b/src/parser/parser.ts
-@@ -133,6 +133,40 @@ export function parseReplay({ metadata, raw }: any): ReplayData {
+@@ -123,6 +123,8 @@ export function parseReplay({ metadata, raw }: any): ReplayData {
+   // over the ones it has not got, so every frame the player can be on has one
+   const first = frames.findIndex((f) => f !== undefined);
+   for (let i = 0; i < first; i++) frames[i] = frames[first];
++  // (and a frame the replay has not got further on holds the one before it)
++  for (let i = first + 1; i < frames.length; i++) if (frames[i] === undefined) frames[i] = frames[i - 1];
+   return {
+     ...(first > 0 ? { held: first } : {}),
+     settings: gameSettings,
+@@ -133,6 +135,50 @@ export function parseReplay({ metadata, raw }: any): ReplayData {
    };
  }
  
 +/** Frame events (pre/post frame, frame start, items) appended to a parsed replay, as parseReplay
 + *  reads them; sizes are the replay's event payload sizes. Returns the newest frame index with
-+ *  both players' post-frame state, or -1. */
++ *  both players' post-frame state, or -1.
++ *
++ *  The replay keeps a frame at every index, as parseReplay leaves it: when the events skip frames
++ *  (the page joined the game's stream after it started) the ones not sent hold the frame before
++ *  them. An event cut short, or one for a frame or a player the chunk never started, is left out. */
 +export function appendEvents(replay: ReplayData, chunk: Uint8Array, sizes: Record<number, number>): number {
 +  const raw = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength);
 +  const version = replay.settings.replayFormatVersion;
++  const frames = replay.frames;
 +  let offset = 0, newest = -1;
 +  while (offset < raw.byteLength) {
 +    const command = raw.getUint8(offset);
 +    const size = sizes[command];
-+    if (size === undefined) break;
-+    switch (command) {
++    if (size === undefined || offset + size + 1 > raw.byteLength) break;
++    // (every one of these events starts with its frame number)
++    const index = command >= 0x37 && command <= 0x3f && size >= 4 ? raw.getInt32(offset + 0x01) + 123 : -1;
++    switch (index < 0 ? -1 : command) {
 +      case 0x37:
-+        handlePreFrameUpdateEvent(raw, offset, version, replay.frames);
++      case 0x3a: {
++        const last = frames[frames.length - 1];
++        if (last) for (let i = frames.length; i < index; i++) frames[i] = last;
++        if (command === 0x37) handlePreFrameUpdateEvent(raw, offset, version, frames);
++        else handleFrameStartEvent(raw, offset, version, frames);
 +        break;
++      }
 +      case 0x38:
-+        handlePostFrameUpdateEvent(raw, offset, version, replay.frames);
-+        newest = Math.max(newest, raw.getInt32(offset + 0x01) + 123);
-+        break;
-+      case 0x3a:
-+        handleFrameStartEvent(raw, offset, version, replay.frames);
++        if (!frames[index]?.players[raw.getUint8(offset + 0x05)]) break;
++        handlePostFrameUpdateEvent(raw, offset, version, frames);
++        newest = Math.max(newest, index);
 +        break;
 +      case 0x3b:
-+        handleItemUpdateEvent(raw, offset, version, replay.frames);
++        if (frames[index]) handleItemUpdateEvent(raw, offset, version, frames);
 +        break;
 +      case 0x3f:
-+        handleFODPlatformEvent(raw, offset, version, replay.frames);
++        if (frames[index]) handleFODPlatformEvent(raw, offset, version, frames);
 +        break;
 +    }
 +    offset += size + 1;
@@ -109,7 +255,7 @@ index 6ecb2ca..ab63b53 100644
    rawData: DataView,
    offset: number,
 diff --git a/src/render3d/Viewer3D.tsx b/src/render3d/Viewer3D.tsx
-index 58381d2..60c3136 100644
+index 58381d2..2e896e6 100644
 --- a/src/render3d/Viewer3D.tsx
 +++ b/src/render3d/Viewer3D.tsx
 @@ -44,6 +44,12 @@ import { GuardFrame, guardTilt } from "./guard";
@@ -125,6 +271,35 @@ index 58381d2..60c3136 100644
  import { ActorFrame, FxWorld, type FxSnapshot, type LearnedFx, type LearnedPiece, NO_WORLD, stepThrough } from "./fx/world";
  import { Checkpoints, jumpTo, type Kept } from "./fx/checkpoints";
  import { buildParticles } from "./fx/draw";
+@@ -138,8 +144,8 @@ function copiesOf(data: ReplayData, player: number): Int8Array {
+   if (!byPlayer) replayCopies.set(data, (byPlayer = new Map()));
+   let out = byPlayer.get(player);
+   if (!out) {
+-    const frames = data.frames.map((f) => {
+-      const st = f.players[player]?.state;
++    const frames = Array.from(data.frames, (f) => {
++      const st = f?.players[player]?.state;
+       return { state: st?.actionStateId ?? -1, dead: !st || gone(st) };
+     });
+     // (whoever he is drinking in: the one in CaptureKirby, 288)
+@@ -705,7 +711,7 @@ export interface Stats {
+ function wanted(data: ReplayData, into: Set<string>) {
+   const costumes = data.settings.playerSettings.map((p) => p?.costumeIndex ?? 0);
+   for (const f of data.frames) {
+-    for (const p of f.players) {
++    for (const p of f?.players ?? []) {
+       if (!p) continue;
+       into.add(`${p.state.internalCharacterId}:${costumes[p.playerIndex] ?? 0}`);
+       if (p.nanaState) into.add(`${p.nanaState.internalCharacterId}:${costumes[p.playerIndex] ?? 0}`);
+@@ -878,7 +884,7 @@ export function Viewer3D(props: { onFail: (reason: string) => void; onStall?: (r
+     const data = rawData();
+     if (!data) return undefined;
+     const all: PlayerState[] = [];
+-    for (const fr of data.frames) for (const p of fr.players) if (p) { all.push(p.state); if (p.nanaState) all.push(p.nanaState); }
++    for (const fr of data.frames) for (const p of fr?.players ?? []) if (p) { all.push(p.state); if (p.nanaState) all.push(p.nanaState); }
+     return floorHeights(all);
+   });
+   /** a fighter's shake this frame (hitlag.ts): the viewer track's draw offset when it has one (the game's own
 @@ -950,6 +956,7 @@ export function Viewer3D(props: { onFail: (reason: string) => void; onStall?: (r
      const actorsAt = (i: number): CamActor[] => {
        const fr = data.frames[i];
@@ -156,6 +331,56 @@ index 58381d2..60c3136 100644
      return t;
    };
    const camFill = () => {
+@@ -1218,7 +1232,7 @@ export function Viewer3D(props: { onFail: (reason: string) => void; onStall?: (r
+     const data = replayStore.replayData, k = kit();
+     if (!data || !k || !mayLoad()) return;
+     const chars = new Set<number>();
+-    for (const f of data.frames) for (const p of f.players) {
++    for (const f of data.frames) for (const p of f?.players ?? []) {
+       if (p) { chars.add(p.state.internalCharacterId); if (p.nanaState) chars.add(p.nanaState.internalCharacterId); }
+     }
+     for (const c of chars) {
+@@ -1262,7 +1276,7 @@ export function Viewer3D(props: { onFail: (reason: string) => void; onStall?: (r
+     const data = replayStore.replayData;
+     if (!data || !mayLoad()) return;
+     const kinds = new Set<number>();
+-    for (const f of data.frames) for (const it of f.items ?? []) {
++    for (const f of data.frames) for (const it of f?.items ?? []) {
+       const k = KIRBY_ITEMS[it.typeId];
+       if (k) kinds.add(k.kind);
+     }
+@@ -1401,11 +1415,11 @@ export function Viewer3D(props: { onFail: (reason: string) => void; onStall?: (r
+       if (!m) moves.set(k, (m = new Set()));
+       m.add(s.actionStateId);
+     };
+-    for (const f of data.frames) for (const p of f.players) if (p) { note(p.state, costumes[p.playerIndex] ?? 0); note(p.nanaState, costumes[p.playerIndex] ?? 0); }
++    for (const f of data.frames) for (const p of f?.players ?? []) if (p) { note(p.state, costumes[p.playerIndex] ?? 0); note(p.nanaState, costumes[p.playerIndex] ?? 0); }
+     // (and the runs over it: their fighters' moves too)
+     for (const g of rawGhosts()) {
+       const gc = g.replayData.settings.playerSettings.map((p) => p?.costumeIndex ?? 0);
+-      for (const f of g.replayData.frames) for (const p of f.players) if (p) { note(p.state, gc[p.playerIndex] ?? 0); note(p.nanaState, gc[p.playerIndex] ?? 0); }
++      for (const f of g.replayData.frames) for (const p of f?.players ?? []) if (p) { note(p.state, gc[p.playerIndex] ?? 0); note(p.nanaState, gc[p.playerIndex] ?? 0); }
+     }
+     // (a slice at a time, in the page's idle time)
+     let left = () => 6;
+@@ -1435,7 +1449,7 @@ export function Viewer3D(props: { onFail: (reason: string) => void; onStall?: (r
+     if (!SNAP) {
+       const seenItems = new Set<string>();
+       for (let f = 0; f < data.frames.length; f++) {
+-        for (const it of data.frames[f].items ?? []) {
++        for (const it of data.frames[f]?.items ?? []) {
+           const k = `${it.typeId}:${it.owner}:${it.state}`;
+           if (seenItems.has(k)) continue;
+           seenItems.add(k);
+@@ -1475,7 +1489,7 @@ export function Viewer3D(props: { onFail: (reason: string) => void; onStall?: (r
+       // (and the replay's, for the frames after a track parts from it)
+       if (!tr?.hasKey("charge", key) || tr.diverges) {
+         let kirby = false;
+-        for (const f of data.frames) if (f.players[ps.playerIndex]?.state.internalCharacterId === KIRBY) { kirby = true; break; }
++        for (const f of data.frames) if (f?.players[ps.playerIndex]?.state.internalCharacterId === KIRBY) { kirby = true; break; }
+         if (kirby) for (const k of copiesOf(data, ps.playerIndex)) kinds.add(k);
+       }
+       for (const k of kinds) if (k >= 0 && k !== KIRBY) untrack(() => kbHat(k, ps.costumeIndex ?? 0));
 @@ -2390,7 +2404,7 @@ export function Viewer3D(props: { onFail: (reason: string) => void; onStall?: (r
        const gd = g.replayData, gf = gd.frames[fno];
        // (a run cut to its moment has nothing before it: parser.ts's held)
@@ -174,6 +399,15 @@ index 58381d2..60c3136 100644
          ghostShield(r, s, h.a.nana ? p.nanaInputs ?? undefined : p.inputs, color);
          if (run !== null && !h.a.nana) {
            tags.push({ n: run, x: s.xPosition, y: s.yPosition + middle(s.internalCharacterId) * 2 + 5, color: g.color });
+@@ -3501,7 +3515,7 @@ export function Viewer3D(props: { onFail: (reason: string) => void; onStall?: (r
+     charsByKey: () => {
+       const out: Record<string, number> = {};
+       for (const fr of rawData()?.frames.slice(0, 400) ?? []) {
+-        for (const p of fr.players) {
++        for (const p of fr?.players ?? []) {
+           if (p?.state) out[actorKey(p.playerIndex, false)] = p.state.internalCharacterId;
+           if (p?.nanaState) out[actorKey(p.playerIndex, true)] = p.nanaState.internalCharacterId;
+         }
 diff --git a/src/render3d/camera.ts b/src/render3d/camera.ts
 index c0d6ca6..04878d2 100644
 --- a/src/render3d/camera.ts
@@ -2337,8 +2571,35 @@ index 57a4e17..1d2b699 100644
 +}
 +
 +
+diff --git a/src/state/fileStore.tsx b/src/state/fileStore.tsx
+index 1f4fbf8..ce35fd3 100644
+--- a/src/state/fileStore.tsx
++++ b/src/state/fileStore.tsx
+@@ -19,7 +19,10 @@ const [state, setState] = createStore<FileStore>({
+ });
+ 
+ export const fileStore = state;
++// (the loads started so far: one that a newer load overtook leaves the store as it is)
++let loads = 0;
+ export async function load(files: File[], startFrame?: number): Promise<void> {
++  const mine = ++loads;
+   setState("parseProgress", 0);
+   setState("urlStartFrame", startFrame);
+   const progressToast = createToast({
+@@ -43,6 +46,11 @@ export async function load(files: File[], startFrame?: number): Promise<void> {
+     failedFilenames: string[];
+     skipCount: number;
+   } = await send(files, () => setState("parseProgress", (p) => p + 1));
++  // (a newer load's files are the ones wanted now: these, read late, would take their place)
++  if (mine !== loads) {
++    dismissToast(progressToast);
++    return;
++  }
+ 
+   // Save results to the store and show results toasts
+   batch(() => {
 diff --git a/src/state/replayStore.tsx b/src/state/replayStore.tsx
-index dd8ddf2..212efb5 100644
+index dd8ddf2..21a4406 100644
 --- a/src/state/replayStore.tsx
 +++ b/src/state/replayStore.tsx
 @@ -17,7 +17,7 @@ import {
@@ -2350,7 +2611,7 @@ index dd8ddf2..212efb5 100644
  import { queries } from "~/search/queries";
  import { Highlight, search } from "~/search/search";
  import { currentSelectionStore } from "~/state/selectionStore";
-@@ -184,6 +184,23 @@ export function speedNormal(): void {
+@@ -184,6 +184,26 @@ export function speedNormal(): void {
    });
  }
  
@@ -2364,6 +2625,9 @@ index dd8ddf2..212efb5 100644
 +export function appendLive(chunk: Uint8Array, sizes: Record<number, number>): void {
 +  const data = replayState.replayData;
 +  if (!data) return;
++  // (it is no longer the replay its bytes were read as: not kept for the next load of them)
++  const shared = pageCache<ReplayData>("replays");
++  for (const [key, kept] of shared) if (kept === data) shared.delete(key);
 +  const last = appendEvents(data, chunk, sizes);
 +  if (last >= 0) {
 +    if (replayState.running) pause();
@@ -2374,3 +2638,108 @@ index dd8ddf2..212efb5 100644
  export function speedFast(): void {
    setReplayState("framesPerTick", 2);
  }
+@@ -337,8 +357,16 @@ createEffect(() => {
+   sound.transport(playing, untrack(() => replayState.frame), rate);
+ });
+ 
++// each read of a selected replay as it ends: in the store (the same replay read again too, when
++// the store's replayData does not change), or failed and why. embed.tsx answers its load by it
++const [replayRead, setReplayRead] = createSignal<{ n: number; error?: string }>({ n: 0 });
++export { replayRead };
++let reading = 0;
++
+ createEffect(async () => {
+   const selected = currentSelectionStore().data.selectedFileAndStub;
++  // (a read still under way is for a selection since replaced: dropped when it ends)
++  const mine = ++reading;
+   // (sound is off for a new replay, and opens this one when turned on)
+   sound.load(selected?.[0]);
+   if (selected === undefined) {
+@@ -348,14 +376,21 @@ createEffect(async () => {
+ 
+   // a replay another player on the page has read already is taken
+   // from it (a preview and the main player read the same one)
+-  const buf = await selected[0].arrayBuffer();
+-  const key = replayKey(buf);
+-  const shared = pageCache<ReplayData>("replays");
+-  let replayData = shared.get(key);
+-  if (!replayData) {
+-    replayData = rawReplay(parseReplay(decode(buf, { useTypedArrays: true })));
+-    shared.set(key, replayData);
+-    trim(shared, 6);
++  let replayData: ReplayData | undefined;
++  try {
++    const buf = await selected[0].arrayBuffer();
++    if (mine !== reading) return;
++    const key = replayKey(buf);
++    const shared = pageCache<ReplayData>("replays");
++    replayData = shared.get(key);
++    if (!replayData) {
++      replayData = rawReplay(parseReplay(decode(buf, { useTypedArrays: true })));
++      shared.set(key, replayData);
++      trim(shared, 6);
++    }
++  } catch (e) {
++    if (mine === reading) setReplayRead((r) => ({ n: r.n + 1, error: String((e as Error)?.message ?? e) }));
++    return;
+   }
+   const data = replayData;
+   // (Slippi Lab's highlights - its own search over every frame, a tenth of a
+@@ -381,12 +416,14 @@ createEffect(async () => {
+   setReplayState({
+     replayData,
+     highlights: Object.fromEntries(Object.entries(queries).map(([name]) => [name, []])),
+-    frame: fileStore.urlStartFrame ?? 0,
++    // (a start frame past the replay's end: its last)
++    frame: Math.max(0, Math.min(fileStore.urlStartFrame ?? 0, data.frames.length - 1)),
+     renderDatas: [],
+     ghosts: [],
+     ghostRenderDatas: [],
+     range: undefined,
+   });
++  setReplayRead((r) => ({ n: r.n + 1 }));
+   if (fileStore.urlStartFrame === undefined || fileStore.urlStartFrame === 0) {
+     begin();
+   }
+@@ -691,20 +728,22 @@ export function getPlayerColor(
+ 
+ function wrapFrame(replayState: ReplayStore, frame: number): number {
+   if (!replayState.replayData) return frame;
++  // (always a frame the replay has: a range given for a longer replay than the one shown - the
++  // game's, while a short run of it is - starts past this one's end)
++  const length = replayState.replayData.frames.length;
++  if (length === 0) return 0;
+   if (replayState.range) {
+     // loop inside the moment, like the video of it would (and no further
+     // than the replay goes: a run can end before the moment's loop does)
+-    const last = replayState.replayData.frames.length - 1;
+-    const [a, b0] = replayState.range;
++    const last = length - 1;
++    const [a0, b0] = replayState.range;
++    const a = Math.max(0, Math.min(a0, last));
+     const b = Math.max(a, Math.min(b0, last));
+     const n = b - a + 1;
+     if (frame < a || frame > b) return a + ((((frame - a) % n) + n) % n);
+     return frame;
+   }
+-  return (
+-    (frame + replayState.replayData.frames.length) %
+-    replayState.replayData.frames.length
+-  );
++  return ((frame % length) + length) % length;
+ }
+ 
+ function wrapHighlight(replayState: ReplayStore, highlight: number): number {
+diff --git a/src/viewer/cameraFrame.ts b/src/viewer/cameraFrame.ts
+index c989be4..dab57b8 100644
+--- a/src/viewer/cameraFrame.ts
++++ b/src/viewer/cameraFrame.ts
+@@ -82,7 +82,7 @@ const inside = (p: Focus, b: Bounds): Focus => ({ x: clamp(p.x, b.left, b.right)
+ 
+ /** the old camera's points: every real fighter, and Nana while she is in the game */
+ export function fighterFocuses(frame: Frame): Focus[] {
+-  return frame.players.filter(Boolean).flatMap((player) =>
++  return (frame?.players ?? []).filter(Boolean).flatMap((player) =>
+     (player.nanaState && !player.nanaState.isDead && player.nanaState.actionStateId > 11
+       ? [player.state, player.nanaState]
+       : [player.state]
