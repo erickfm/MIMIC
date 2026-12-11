@@ -141,9 +141,25 @@ class _PipeReader:
         return out
 
 
+_FRAME_SEEDS = {}
+
+
+def has_frame_seeds(exe=None):
+    """Whether this sim build takes per-frame seeds (MeleeSim(frame_seeds=True)): builds from before
+    2026-12-09 don't know the flag."""
+    exe = Path(exe or DEFAULT_EXE)
+    try:
+        key = (str(exe), exe.stat().st_mtime_ns)
+    except OSError:
+        return False
+    if key not in _FRAME_SEEDS:
+        _FRAME_SEEDS[key] = b"--env-frame-seeds" in exe.read_bytes()
+    return _FRAME_SEEDS[key]
+
+
 class MeleeSim:
     def __init__(self, template_slp, exe=DEFAULT_EXE, iso=DEFAULT_ISO, seed=None, rng="offline",
-                 audio=False, render=None, log_path=None, timeout=30.0):
+                 audio=False, render=None, log_path=None, timeout=30.0, frame_seeds=False):
         self.template = str(Path(template_slp).resolve())
         self.exe = Path(exe).resolve()
         self.iso = str(Path(iso).resolve())
@@ -154,6 +170,12 @@ class MeleeSim:
             raise ValueError(f"rng must be 'offline' or 'online', not {rng!r}")
         self.seed = seed
         self.rng = rng
+        # frame_seeds: reset/step/send/place take `seed`, the RNG seed of the frame those pads are
+        # for; that frame runs on it instead of the rule's. For replaying an online recording with
+        # the seeds it holds (Slippi 3.20 changed the rule, and its counter can skip ahead mid-game;
+        # drill/seeds.py). Needs a sim built from the current tools/patches: an older one exits
+        # at once on the flag (has_frame_seeds() tells).
+        self.frame_seeds = frame_seeds
         # Speed: audio mixing never touches game state (exact without it, ~3x faster). Skipping the
         # render pass is exact under online RNG (overwritten every frame) but shifts the offline
         # RNG stream (some effects draw random numbers while rendering), so by default it is
@@ -168,9 +190,10 @@ class MeleeSim:
         self._reader = None
         self.extra_frames = 0   # engine frames that ran without a pad read of their own
 
-    def reset(self, initial_pads=None):
+    def reset(self, initial_pads=None, seed=None):
         """Start a fresh match; returns its first frame (index -123). `initial_pads` is the
-        controller state going into the match (neutral by default): frame -123 runs on it."""
+        controller state going into the match (neutral by default): frame -123 runs on it.
+        seed (frame_seeds only): frame -123's RNG seed."""
         self.close()
         self._tmp = tempfile.TemporaryDirectory(prefix="meleesim_")
         if _WINDOWS:
@@ -191,6 +214,8 @@ class MeleeSim:
             cmd += ["--no-audio"]
         if not self.render:
             cmd += ["--no-render"]
+        if self.frame_seeds:
+            cmd += ["--env-frame-seeds"]
         if self.log_path:
             cmd += ["--log-file", str(self.log_path)]
         # cwd: the checkout root, where the host finds port/slippi_sys_playback.
@@ -210,25 +235,32 @@ class MeleeSim:
             self._r = os.fdopen(from_host_r, "rb", buffering=0)
             self._reader = None
         self.done = False
-        self._w.write(b"".join(p.pack() for p in (initial_pads or [Pad()] * 4)))
+        self._w.write(self._seed(seed) + b"".join(p.pack() for p in (initial_pads or [Pad()] * 4)))
         return self._recv()
 
-    def step(self, pads):
+    def _seed(self, seed):
+        if seed is None:
+            return b""
+        if not self.frame_seeds:
+            raise ValueError("a per-frame seed needs MeleeSim(frame_seeds=True)")
+        return b"\xff\xffSD" + struct.pack("<I", seed & 0xFFFFFFFF)
+
+    def step(self, pads, seed=None):
         """Send the pads for the next frame (4 Pads, ports 1-4); returns that frame."""
-        self.send(pads)
+        self.send(pads, seed)
         return self.recv()
 
     # step() split in two, so one controller can send to many sims before collecting any: the
     # games then advance in parallel.
-    def send(self, pads):
+    def send(self, pads, seed=None):
         if self.done:
             raise RuntimeError("step() after the match ended; call reset()")
-        self._w.write(pads if isinstance(pads, (bytes, bytearray)) else b"".join(p.pack() for p in pads))
+        self._w.write(self._seed(seed) + (pads if isinstance(pads, (bytes, bytearray)) else b"".join(p.pack() for p in pads)))
 
     def recv(self):
         return self._recv()
 
-    def place(self, places, pads):
+    def place(self, places, pads, seed=None):
         """Put fighters somewhere, then step with `pads` (coach lab). places: {port (0-3): (x, y,
         facing (+1 right / -1 left), percent)}. Each placed fighter starts the next frame at that
         spot, still and airborne (the game sets it down if it's on the ground), at that percent."""
@@ -236,7 +268,7 @@ class MeleeSim:
         for port, (x, y, facing, pct) in places.items():
             body[20 * port] = 1
             struct.pack_into("<ffff", body, 20 * port + 4, float(x), float(y), float(facing), float(pct))
-        self.send(b"\xff\xffPL" + bytes(body) + (pads if isinstance(pads, (bytes, bytearray)) else b"".join(p.pack() for p in pads)))
+        self.send(b"\xff\xffPL" + bytes(body) + (pads if isinstance(pads, (bytes, bytearray)) else b"".join(p.pack() for p in pads)), seed)
         return self.recv()
 
     def _read(self, n):
@@ -273,7 +305,7 @@ class MeleeSim:
         return frames[-1] if frames else None
 
     def close(self):
-        if self.proc is not None:
+        if getattr(self, "proc", None) is not None:   # (None also when __init__ raised)
             for f in (getattr(self, "_w", None), getattr(self, "_r", None)):
                 try:
                     f and f.close()
@@ -285,7 +317,7 @@ class MeleeSim:
                 self.proc.kill()
                 self.proc.wait()
             self.proc = None
-        if self._tmp is not None:
+        if getattr(self, "_tmp", None) is not None:
             self._tmp.cleanup()
             self._tmp = None
         self.done = True

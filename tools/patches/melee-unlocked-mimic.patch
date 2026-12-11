@@ -1,6 +1,7 @@
 MIMIC changes to Melee Unlocked (Linux native host + game shim):
   --replay / --replay-dump: Slippi replay playback for fidelity checks (tools/sim_replay_check.py)
-  --env-template / --env-fds / --env-seed / --env-online-rng: live-match RL env mode (rlvr/sim/melee_sim.py)
+  --env-template / --env-fds / --env-seed / --env-online-rng / --env-frame-seeds: live-match RL env mode
+    (rlvr/sim/melee_sim.py; frame seeds: an online recording replayed on the seeds it holds, drill/seeds.py)
   --no-audio / --no-render: skip audio mixing / the render pass (speed; see melee_sim.py)
   Windows: the same headless host (port/linux) builds with MinGW-w64 GCC (port/linux/win_compat.h,
   win_utf8.rc; tools/build_native_sim_windows.ps1); the env stream may run over stdin/stdout
@@ -444,7 +445,7 @@ index 26670fc..a992472 100644
    bool success=false;
    auto expect=[](bool condition,const char* message) { if (!condition) throw std::runtime_error(message); };
 diff --git a/port/linux/host_services.h b/port/linux/host_services.h
-index 9aa5fea..9c82c2f 100644
+index 9aa5fea..dae20b9 100644
 --- a/port/linux/host_services.h
 +++ b/port/linux/host_services.h
 @@ -15,7 +15,11 @@ constexpr uintptr_t game_image_base = 0x82800000u;
@@ -468,7 +469,7 @@ index 9aa5fea..9c82c2f 100644
 +  // --env (MIMIC RL env): live match from env_template's game info; pads/events over env_fds.
 +  std::string env_template;
 +  int env_in = -1, env_out = -1;
-+  bool has_env_seed = false, env_online_rng = false;
++  bool has_env_seed = false, env_online_rng = false, env_frame_seeds = false;
 +  // --no-audio: skip audio mixing (exact: audio never touches game state). --no-render: skip the
 +  // scene loop's render pass (exact under Slippi online RNG; offline it shifts the RNG stream,
 +  // since some effects draw random numbers while rendering).
@@ -478,7 +479,7 @@ index 9aa5fea..9c82c2f 100644
  
  struct Counters {
 diff --git a/port/linux/main.cpp b/port/linux/main.cpp
-index ccca855..18d99b3 100644
+index ccca855..c55db2e 100644
 --- a/port/linux/main.cpp
 +++ b/port/linux/main.cpp
 @@ -1,6 +1,10 @@
@@ -517,7 +518,7 @@ index ccca855..18d99b3 100644
      for (int index = 1; index < argc; ++index) {
        const std::string arg(argv[index]);
        auto next = [&]() -> const char* {
-@@ -159,6 +175,24 @@ int main(int argc, char** argv) {
+@@ -159,6 +175,25 @@ int main(int argc, char** argv) {
        else if (arg == "--log-file") config.log_path = next();
        else if (arg == "--card-dir") config.card_dir = next();
        else if (arg == "--input-script") config.input_script = next();
@@ -532,6 +533,7 @@ index ccca855..18d99b3 100644
 +        config.env_in = std::stoi(v.substr(0, comma)); config.env_out = std::stoi(v.substr(comma + 1));
 +      }
 +      else if (arg == "--env-online-rng") config.env_online_rng = true;
++      else if (arg == "--env-frame-seeds") config.env_frame_seeds = true;
 +      else if (arg == "--no-audio") config.no_audio = true;
 +#ifdef _WIN32
 +      else if (arg == "--no-render") { config.no_render = true; mu_win::setenv("MELEE_SKIP_RENDER", "1", 1); }
@@ -542,13 +544,14 @@ index ccca855..18d99b3 100644
        else if (arg == "--state-digest") digest_path = next();
        else if (arg == "--frames") {
          const auto frames = number(next(), "frame count");
-@@ -203,6 +237,14 @@ int main(int argc, char** argv) {
+@@ -203,6 +238,15 @@ int main(int argc, char** argv) {
      if (!config.headless) throw std::runtime_error("this build has no graphics; rebuild with MELEE_LINUX_GRAPHICS=ON");
  #endif
      std::string error;
 +    if (!config.env_template.empty() &&
 +        !linux_host::replay::load_env(config.env_template, config.sys_dir, config.env_in, config.env_out,
-+                                      config.has_env_seed, config.env_seed, config.env_online_rng))
++                                      config.has_env_seed, config.env_seed, config.env_online_rng,
++                                      config.env_frame_seeds))
 +      return 2;
 +    if (!config.replay_path.empty() &&
 +        !linux_host::replay::load(config.replay_path, config.sys_dir,
@@ -559,10 +562,10 @@ index ccca855..18d99b3 100644
      Presentation presentation;
 diff --git a/port/linux/replay_host.cpp b/port/linux/replay_host.cpp
 new file mode 100644
-index 0000000..fa4d8bb
+index 0000000..e38c854
 --- /dev/null
 +++ b/port/linux/replay_host.cpp
-@@ -0,0 +1,435 @@
+@@ -0,0 +1,457 @@
 +// Linux --replay. See replay_host.h.
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#include "replay_host.h"
@@ -605,6 +608,8 @@ index 0000000..fa4d8bb
 +// read returns (frame -123 consumes the last of them). Wire format, host -> controller: u32 kind (1 frame, 2 done), u32 size,
 +// then `size` bytes of events (u8 command, u32 LE size, payload). Controller -> host: 4 x
 +// {u16 button, i8 stick_x, stick_y, sub_x, sub_y, u8 trigger_l, trigger_r} (32 bytes, LE).
++// With --env-frame-seeds the pads may be preceded by FF FF 'S' 'D' + u32 LE: the RNG seed of the
++// frame they are for (it comes before a placement's FF FF 'P' 'L' block when both are sent).
 +// The descriptors may be the host's stdin and stdout (--env-fds 0,1; how Windows runs it, where a
 +// child can't inherit other pipe descriptors): stdout is then moved to a private descriptor and
 +// descriptor 1 pointed at stderr, so nothing else the process prints can reach the stream.
@@ -619,6 +624,11 @@ index 0000000..fa4d8bb
 +// --env-online-rng: Slippi online's per-frame RNG (its netplay codes overwrite the seed every
 +// frame with ((frame + 123) << 16) | the match's low 16 bits), instead of the free-running chain.
 +bool g_online_rng = false;
++// --env-frame-seeds: pads may come with the RNG seed of the frame they are for ("SD", below);
++// that frame then runs on it, whatever the mode. For replaying an online recording with the
++// seeds it holds: Slippi's rule changed in 3.20 and its counter can skip ahead mid-game.
++bool g_frame_seeds = false, g_has_next_seed = false;
++uint32_t g_next_seed = 0;
 +uint32_t g_idle_reads = 0;    // pad reads since the last frame (after the match started)
 +constexpr uint32_t kIdleLimit = 600;   // 10 s of game time with no frame: the match is over
 +MuPadStatus g_pads[4]{};
@@ -771,7 +781,11 @@ index 0000000..fa4d8bb
 +  *out = MuReplayFrame{};
 +  if (g_env) {   // live: no recorded frames; the RNG runs free after the optional first-frame seed
 +    out->result = MU_REPLAY_CONTINUE;
-+    if (g_online_rng) {
++    if (g_has_next_seed) {
++      g_has_next_seed = false;
++      out->seed_exists = 1;
++      out->seed = g_next_seed;
++    } else if (g_online_rng) {
 +      out->seed_exists = 1;
 +      out->seed = ((uint32_t)(frame - Slippi::GAME_FIRST_FRAME) << 16) | (g_first_seed & 0xFFFFu);
 +    } else if (frame == Slippi::GAME_FIRST_FRAME && g_has_first_seed) {
@@ -889,7 +903,7 @@ index 0000000..fa4d8bb
 +}
 +
 +bool load_env(const std::string& template_slp, const std::string& sys_dir, int fd_in, int fd_out,
-+              bool has_seed, uint32_t seed, bool online_rng) {
++              bool has_seed, uint32_t seed, bool online_rng, bool frame_seeds) {
 +  if (!prepare_start(template_slp, sys_dir)) return false;
 +  g_start.live = 1;
 +  g_start.resync = 0;
@@ -899,6 +913,7 @@ index 0000000..fa4d8bb
 +  g_has_first_seed = has_seed;
 +  g_first_seed = seed;
 +  g_online_rng = online_rng;
++  g_frame_seeds = frame_seeds;
 +  for (int i = 0; i < 4; ++i) g_port_used[i] = g_start.game_info[0x60 + 0x24 * i + 1] != 3;   // player type 3: none
 +  g_env = true;
 +#ifdef _WIN32
@@ -936,6 +951,16 @@ index 0000000..fa4d8bb
 +    logf("env: controller closed the pipe; stopping");
 +    request_stop(0);
 +    return;
++  }
++  if (g_frame_seeds && wire[0] == 0xFF && wire[1] == 0xFF && wire[2] == 'S' && wire[3] == 'D') {
++    // "SD" + u32 LE: the next frame's RNG seed, ahead of the rest of the message
++    g_next_seed = (uint32_t)wire[4] | (uint32_t)wire[5] << 8 | (uint32_t)wire[6] << 16 | (uint32_t)wire[7] << 24;
++    g_has_next_seed = true;
++    std::memmove(wire, wire + 8, sizeof wire - 8);
++    if (!read_all(g_in, wire + sizeof wire - 8, 8)) {
++      request_stop(0);
++      return;
++    }
 +  }
 +  if (wire[0] == 0xFF && wire[1] == 0xFF && wire[2] == 'P' && wire[3] == 'L') {
 +    uint8_t body[4 * 20];
@@ -1000,10 +1025,10 @@ index 0000000..fa4d8bb
 +}  // namespace linux_host::replay
 diff --git a/port/linux/replay_host.h b/port/linux/replay_host.h
 new file mode 100644
-index 0000000..5b44911
+index 0000000..16a5d97
 --- /dev/null
 +++ b/port/linux/replay_host.h
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,24 @@
 +// Linux --replay: the host side of Slippi replay playback (MuHostApi version 9), for fidelity checks.
 +// Plays one .slp's recorded inputs (resync off: positions/actions are simulated, not restored) and
 +// dumps every event the game emits, so a checker can diff the native post-frames against the
@@ -1020,9 +1045,10 @@ index 0000000..5b44911
 +// --env: a live match entered from template_slp's game info and code list, pads from fd_in, each
 +// finished frame's events to fd_out (wire format in replay_host.cpp). has_seed: the RNG state at
 +// the match's first frame (-123), restored once; the RNG then runs free. online_rng: Slippi
-+// online's per-frame seed instead ((frame + 123) << 16 | seed's low 16 bits).
++// online's per-frame seed instead ((frame + 123) << 16 | seed's low 16 bits). frame_seeds: the
++// controller may send a frame's seed with its pads ("SD" in the wire format); it wins over both.
 +bool load_env(const std::string& template_slp, const std::string& sys_dir, int fd_in, int fd_out,
-+              bool has_seed, uint32_t seed, bool online_rng);
++              bool has_seed, uint32_t seed, bool online_rng, bool frame_seeds = false);
 +bool env_active();
 +void env_pads(MuPadStatus out[4]);   // pad_read in env mode
 +void install(MuHostApi& h);   // fills the version 9 replay group
