@@ -2,6 +2,7 @@ MIMIC changes to Melee Unlocked (Linux native host + game shim):
   --replay / --replay-dump: Slippi replay playback for fidelity checks (tools/sim_replay_check.py)
   --env-template / --env-fds / --env-seed / --env-online-rng / --env-frame-seeds: live-match RL env mode
     (rlvr/sim/melee_sim.py; frame seeds: an online recording replayed on the seeds it holds, drill/seeds.py)
+    a pad message may also set a fighter's forced tech choice (FF FF 'T' 'K'; drill/defender.py)
   --no-audio / --no-render: skip audio mixing / the render pass (speed; see melee_sim.py)
   Windows: the same headless host (port/linux) builds with MinGW-w64 GCC (port/linux/win_compat.h,
   win_utf8.rc; tools/build_native_sim_windows.ps1); the env stream may run over stdin/stdout
@@ -562,10 +563,10 @@ index ccca855..c55db2e 100644
      Presentation presentation;
 diff --git a/port/linux/replay_host.cpp b/port/linux/replay_host.cpp
 new file mode 100644
-index 0000000..e38c854
+index 0000000..008fffe
 --- /dev/null
 +++ b/port/linux/replay_host.cpp
-@@ -0,0 +1,457 @@
+@@ -0,0 +1,478 @@
 +// Linux --replay. See replay_host.h.
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#include "replay_host.h"
@@ -610,6 +611,7 @@ index 0000000..e38c854
 +// {u16 button, i8 stick_x, stick_y, sub_x, sub_y, u8 trigger_l, trigger_r} (32 bytes, LE).
 +// With --env-frame-seeds the pads may be preceded by FF FF 'S' 'D' + u32 LE: the RNG seed of the
 +// frame they are for (it comes before a placement's FF FF 'P' 'L' block when both are sent).
++// FF FF 'T' 'K' + 4 bytes (after a seed, before a placement) sets each port's forced tech choice.
 +// The descriptors may be the host's stdin and stdout (--env-fds 0,1; how Windows runs it, where a
 +// child can't inherit other pipe descriptors): stdout is then moved to a private descriptor and
 +// descriptor 1 pointed at stderr, so nothing else the process prints can reach the stream.
@@ -773,6 +775,7 @@ index 0000000..e38c854
 +}
 +
 +bool g_place[4];            // MIMIC lab placements waiting for the next frame record (read_pads)
++uint8_t g_tech[4];          // MIMIC-TK: a port's forced tech choice (0 the game decides), kept until changed
 +float g_place_val[4][4];    // x, y, facing, percent
 +
 +const MuReplayStart* h_start() { return g_game ? &g_start : nullptr; }
@@ -791,6 +794,12 @@ index 0000000..e38c854
 +    } else if (frame == Slippi::GAME_FIRST_FRAME && g_has_first_seed) {
 +      out->seed_exists = 1;
 +      out->seed = g_first_seed;
++    }
++    for (int i = 0; i < 4; ++i) {
++      if (!g_tech[i]) continue;
++      MuReplayCharacter& c = out->character[i][0];
++      c.present = 1;
++      c.action_state = 0x544B0000u | g_tech[i];   // "TK": mu_replay.c mu_mimic_tech
 +    }
 +    for (int i = 0; i < 4; ++i) {
 +      if (!g_place[i]) continue;
@@ -956,6 +965,19 @@ index 0000000..e38c854
 +    // "SD" + u32 LE: the next frame's RNG seed, ahead of the rest of the message
 +    g_next_seed = (uint32_t)wire[4] | (uint32_t)wire[5] << 8 | (uint32_t)wire[6] << 16 | (uint32_t)wire[7] << 24;
 +    g_has_next_seed = true;
++    std::memmove(wire, wire + 8, sizeof wire - 8);
++    if (!read_all(g_in, wire + sizeof wire - 8, 8)) {
++      request_stop(0);
++      return;
++    }
++  }
++  if (wire[0] == 0xFF && wire[1] == 0xFF && wire[2] == 'T' && wire[3] == 'K') {
++    // MIMIC-TK: "TK" + one byte per port: what that fighter does on landing in tumble from now on,
++    // whatever it presses (0 the game decides, 1 tech in place, 2 tech roll forward, 3 tech roll
++    // back, 4 no tech). For a scripted practice opponent (drill/defender.py).
++    if (std::memcmp(g_tech, wire + 4, 4) != 0)
++      logf("env: MIMIC-TK tech choice per port %d %d %d %d", wire[4], wire[5], wire[6], wire[7]);
++    std::memcpy(g_tech, wire + 4, 4);
 +    std::memmove(wire, wire + 8, sizeof wire - 8);
 +    if (!read_all(g_in, wire + sizeof wire - 8, 8)) {
 +      request_stop(0);
@@ -1167,8 +1189,42 @@ index 5e57a81..7b31c22 100644
  #else
      result->file = std::make_unique<std::ifstream>(path, std::ios::in | std::ios::binary);
  #endif
+diff --git a/sourceport/game/shim/mu_20xx_cpu.c b/sourceport/game/shim/mu_20xx_cpu.c
+index fe56cff..3d5f86d 100644
+--- a/sourceport/game/shim/mu_20xx_cpu.c
++++ b/sourceport/game/shim/mu_20xx_cpu.c
+@@ -199,9 +199,17 @@ static float deg_sin(int degrees)
+ /* -------------------------------------------------------------------------------------------
+  * "20XX Teching Options", 80098948: ftCo_80098928, the tech roll check on landing in tumble.
+  * ------------------------------------------------------------------------------------------- */
++int mu_mimic_tech(int port);   /* mu_replay.c: MIMIC env, a fighter's forced tech choice */
++
+ int mu_20xx_cpu_tech_roll(Fighter* fp)
+ {
+     const int mode = cpu_field(MU_CPU_TECH_MASK, MU_CPU_TECH_SHIFT);
++    switch (mu_mimic_tech(fp->player_idx)) {
++    case 1: case 4: return 3;   /* no roll: the place check decides */
++    case 2: return 1;
++    case 3: return 2;
++    default: break;
++    }
+     if (mode == 0) {
+         return 0;
+     }
+@@ -227,6 +235,11 @@ int mu_20xx_cpu_tech_roll(Fighter* fp)
+ int mu_20xx_cpu_tech_place(Fighter* fp)
+ {
+     const int mode = cpu_field(MU_CPU_TECH_MASK, MU_CPU_TECH_SHIFT);
++    switch (mu_mimic_tech(fp->player_idx)) {
++    case 1: case 2: case 3: return 1;
++    case 4: return 2;
++    default: break;
++    }
+     if (mode == 0) {
+         return 0;
+     }
 diff --git a/sourceport/game/shim/mu_replay.c b/sourceport/game/shim/mu_replay.c
-index 2b6a70b..a63d718 100644
+index 2b6a70b..b4718b9 100644
 --- a/sourceport/game/shim/mu_replay.c
 +++ b/sourceport/game/shim/mu_replay.c
 @@ -16,6 +16,8 @@
@@ -1188,7 +1244,7 @@ index 2b6a70b..a63d718 100644
  int mu_replay_abi_ps_frozen_toggle(void);
  int mu_replay_abi_fetch(int frame);
  int mu_replay_abi_last_result(void);
-@@ -627,6 +630,45 @@ void mu_replay_post_frame(Fighter* fp)
+@@ -627,6 +630,70 @@ void mu_replay_post_frame(Fighter* fp)
      mu_replay_abi_event(0x38, b + 1, sizeof b - 1);
  }
  
@@ -1231,10 +1287,35 @@ index 2b6a70b..a63d718 100644
 +    box->ext.h.y = box->target_ext.h.y;
 +}
 +
++/* MIMIC env: a fighter's forced tech choice for this frame (host: FF FF 'T' 'K'), read by the
++ * tech hooks in mu_20xx_cpu.c. 0 the game decides, 1 in place, 2 roll forward, 3 roll back,
++ * 4 no tech. */
++static unsigned char mimic_tech[4];
++int mu_mimic_tech(int port)
++{
++    return port >= 0 && port < 4 && mu_replay_abi_live() ? mimic_tech[port] : 0;
++}
++
++static void mu_mimic_tech_read(Fighter* fp)
++{
++    float f[9];
++    unsigned int buttons, action, seed;
++    unsigned char raw[4];
++    int opt = 0;
++
++    if (mu_replay_abi_character(fp->player_idx, 0, f, &buttons, &action, &seed, raw) &&
++        (action & 0xFFFF0000u) == 0x544B0000u) {
++        opt = (int) (action & 0xFFu);
++    }
++    if (fp->player_idx < 4) {
++        mimic_tech[fp->player_idx] = (unsigned char) (opt <= 4 ? opt : 0);
++    }
++}
++
  /* ---- RestoreGameFrame (8006b0dc, Fighter_procInput before Fighter_procInput_Inner1) ---- */
  void mu_replay_input(Fighter* fp)
  {
-@@ -644,6 +686,14 @@ void mu_replay_input(Fighter* fp)
+@@ -644,6 +711,15 @@ void mu_replay_input(Fighter* fp)
          return;
      }
      follower = is_follower(fp);
@@ -1242,6 +1323,7 @@ index 2b6a70b..a63d718 100644
 +    if (mu_replay_abi_live()) {
 +        if (!follower) {
 +            mu_lab_place(fp);
++            mu_mimic_tech_read(fp);
 +        }
 +        emit_pre_frame(fp);
 +        return;

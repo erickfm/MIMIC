@@ -157,6 +157,22 @@ def has_frame_seeds(exe=None):
     return _FRAME_SEEDS[key]
 
 
+def has_tech_option(exe=None):
+    """Whether this sim build takes a forced tech choice per fighter (send(..., tech=)): builds from
+    before 2026-12-10 don't."""
+    exe = Path(exe or DEFAULT_EXE)
+    try:
+        key = (str(exe), exe.stat().st_mtime_ns, "tk")
+    except OSError:
+        return False
+    if key not in _FRAME_SEEDS:
+        _FRAME_SEEDS[key] = b"MIMIC-TK" in exe.read_bytes()
+    return _FRAME_SEEDS[key]
+
+
+TECH = {None: 0, "game": 0, "in place": 1, "forward": 2, "back": 3, "miss": 4}
+
+
 class MeleeSim:
     def __init__(self, template_slp, exe=DEFAULT_EXE, iso=DEFAULT_ISO, seed=None, rng="offline",
                  audio=False, render=None, log_path=None, timeout=30.0, frame_seeds=False):
@@ -245,17 +261,25 @@ class MeleeSim:
             raise ValueError("a per-frame seed needs MeleeSim(frame_seeds=True)")
         return b"\xff\xffSD" + struct.pack("<I", seed & 0xFFFFFFFF)
 
-    def step(self, pads, seed=None):
+    @staticmethod
+    def _tech(tech):
+        """tech: None, or one choice per port (4 of TECH's keys or 0-4): what each fighter does on
+        landing in tumble from now on, whatever it presses (kept until sent again)."""
+        if tech is None:
+            return b""
+        return b"\xff\xffTK" + bytes(TECH.get(t, t) for t in tech)
+
+    def step(self, pads, seed=None, tech=None):
         """Send the pads for the next frame (4 Pads, ports 1-4); returns that frame."""
-        self.send(pads, seed)
+        self.send(pads, seed, tech)
         return self.recv()
 
     # step() split in two, so one controller can send to many sims before collecting any: the
     # games then advance in parallel.
-    def send(self, pads, seed=None):
+    def send(self, pads, seed=None, tech=None):
         if self.done:
             raise RuntimeError("step() after the match ended; call reset()")
-        self._w.write(self._seed(seed) + (pads if isinstance(pads, (bytes, bytearray)) else b"".join(p.pack() for p in pads)))
+        self._w.write(self._seed(seed) + self._tech(tech) + (pads if isinstance(pads, (bytes, bytearray)) else b"".join(p.pack() for p in pads)))
 
     def recv(self):
         return self._recv()

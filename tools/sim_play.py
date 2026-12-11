@@ -43,7 +43,8 @@ def play_match(job):
     from rlvr.sim.gamestate import SlippiParser, SlpWriter
     from rlvr.sim.melee_sim import MeleeSim
 
-    template, policies, seed, out_path, temperature = job
+    template, policies, seed, out_path, temperature, *rest = job
+    rng = rest[0] if rest else "offline"      # "online": Slippi netplay's per-frame seeds (what Drill replays exactly)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     players = template_players(template)
     if len(players) != 2:
@@ -56,7 +57,7 @@ def play_match(job):
         ctx = _make_ctx(load_inference_context(str(ckpt_dir)), cfg)
         sides.append(dict(port=port, char=char, build=build, ctrl=SimController(),
                           state=PlayerState(model, cfg.max_seq_len, device, ctx=ctx), ctx=ctx))
-    sim = MeleeSim(template, seed=seed)
+    sim = MeleeSim(template, seed=seed, rng=rng)
     parser, writer = SlippiParser(template), SlpWriter(template)
     t0 = time.time()
     frame = sim.reset()
